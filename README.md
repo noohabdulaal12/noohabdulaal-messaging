@@ -1,63 +1,75 @@
-# Quietbox — Local-First Multi-Account Messaging Prototype
+# Messaging (`messaging.noohabdulaal.com`)
 
-A 100% browser-native, local-first messaging prototype built with **SolidJS + TypeScript + Vite**.
+A local-first, web-only messaging app built with **SolidJS + TypeScript + Vite** and deployable on **Cloudflare Pages + Workers (Durable Objects)**.
 
-- **Zero Cloud Storage & Zero WASM / Tauri Wrappers**
-- **Zero Third-Party Crypto Libraries** — strictly uses native browser **Web Crypto API** (`ECDSA P-256`, `ECDH P-256`, `PBKDF2-HMAC-SHA256`, `AES-256-GCM`, `SHA-256`), native `CompressionStream` / `DecompressionStream` (`gzip`), and **WebAuthn / Passkeys** (`navigator.credentials`).
-- **Strict Per-Account IndexedDB Isolation** — lightweight header registry (`quietbox_account_registry`) + dedicated database per account (`app_profile_<accountId>`), explicitly closed and scrubbed from memory when switching profiles.
-- **Encrypted Single-File Backups (`.enc`)** — gzipped + PBKDF2/AES-GCM authenticated single-file export & drag-and-drop restore.
-- **WebRTC P2P Device Transfer** — direct browser-to-browser `RTCDataChannel` streaming (16KB–64KB chunks with `bufferedAmount` backpressure & SHA-256 verification), paired via a zero-storage local WebSocket signaling server (`server/signaling.ts`) **or** a serverless Manual Copy-Paste SDP fallback.
+- **Zero WASM / Zero Desktop Wrappers / Zero Third-Party Crypto Libraries** — strictly native browser **Web Crypto API** (`ECDSA P-256`, `ECDH P-256`, `PBKDF2-HMAC-SHA256`, `AES-256-GCM`, `SHA-256`), `CompressionStream` / `DecompressionStream` (`gzip`), `MediaRecorder`, and **WebAuthn / Passkeys**.
+- **No Phone Number, Email, or Central Chat Database** — every account lives in its own isolated IndexedDB (`app_profile_<accountId>`), explicitly closed and cleared from memory on switch/lock.
+- **Tiny Production Bundle** — **~51 KB gzipped JS** (+ 3.5 KB CSS).
 
 ---
 
-## Quick Start
+## Features
+
+- **Numberless Multi-Account Identity**
+  - Generates local `ECDSA` + `ECDH P-256` keypairs and a collision-resistant 12-character Base32 friend code (`XXXX-XXXX-XXXX`, $\approx 1.15 \times 10^{18}$ possibilities).
+  - Strict per-account IndexedDB isolation (`messaging_account_registry` + `app_profile_<accountId>`).
+  - Optional **Profile PIN** (`PBKDF2` + `AES-256-GCM` encryption at rest) and **WebAuthn Passkeys**.
+  - Requests persistent browser storage via `navigator.storage.persist()`.
+- **E2E-Encrypted Direct & Group Messaging**
+  - Live messaging across same-origin tabs (`BroadcastChannel`) and across devices via an ephemeral WebSocket relay.
+  - **ECDSA challenge-response authentication + key pinning** stops friend-code hijacking.
+  - **First-message E2E encryption** via `chat-lookup` (`ECDH P-256` + `AES-256-GCM`).
+  - **Offline delivery queue** (14-day TTL, max 500 messages per code) deleted immediately on `chat-ack`.
+  - **Group chats** with shared `AES-256-GCM` group key, admin roles, add/remove/leave, and **automatic key rotation** when someone leaves or is removed.
+  - **Sender-only / unsent message deletion** verified by signature and tombstoned across synced devices.
+- **Hybrid Encrypted File & Voice Sharing**
+  - Client-side `AES-256-GCM` encryption with `SHA-256` integrity verification.
+  - Streams **directly P2P via WebRTC DataChannels** when the recipient is online.
+  - Falls back to a **blind encrypted temporary drop** (`/blob/:dropId`, 7-day TTL) with **ECDSA-authenticated `PUT` uploads** (`401` on unauthenticated requests) — Durable Object SQLite up to 1.5 MB out-of-the-box, or optional **Cloudflare R2** up to 15 MB.
+  - Built-in **voice messages** via native `MediaRecorder` (`audio/webm` / `audio/mp4` fallback).
+- **Live Open-Device Sync**
+  - Automatically syncs and merges chats/messages (including delete tombstones) whenever two devices/tabs with the same account are open simultaneously, encrypted with the account's own key.
+- **Encrypted Single-File Backups (`.enc`) & P2P Device Transfer**
+  - Export/restore gzipped, authenticated `.enc` archives (`MSGBKP01`) with clean wrong-passphrase handling.
+  - Direct browser-to-browser **WebRTC DataChannel** account transfer with QR pairing, 16KB–64KB chunked backpressure, `SHA-256` verification, and a serverless **Manual Copy-Paste SDP** fallback.
+
+---
+
+## Local Development
 
 ```bash
 npm install
 npm run dev
 ```
 
-`npm run dev` starts **both**:
-1. **Vite Web App** on `http://localhost:5173` (with `--host` enabled for two-device LAN testing and `/ws-signaling` proxied automatically).
-2. **Local WebRTC Signaling Server** (`server/signaling.ts`) on `ws://localhost:8787`.
+Starts both:
+1. **Vite Web App** on `http://localhost:5173` (proxying `/ws-signaling` and `/blob` automatically).
+2. **Local Node.js Relay** (`server/signaling.ts`) on `ws://localhost:8787`.
 
-### Individual Scripts
+### Scripts
 
-- `npm run dev` — Run Vite dev server + WebSocket signaling server together
-- `npm run dev:web` — Run only the Vite web server (`--host` enabled; Manual SDP P2P still works with zero server!)
-- `npm run dev:signal` — Run only the minimal `ws` signaling server (`server/signaling.ts`)
+- `npm run dev` — Run Vite web app + local relay together
+- `npm run dev:web` — Run Vite only
+- `npm run dev:signal` — Run local relay (`server/signaling.ts`) only
 - `npm run typecheck` — Run `tsc --noEmit`
 - `npm run build` — Typecheck and build production bundle to `dist/`
-- `npm test` — Run automated Vitest suite verifying Web Crypto keys, PIN vault encryption, IndexedDB isolation, `.enc` backup/restore, DataChannel chunking, and WebSocket signaling
+- `npm test` — Run automated Vitest integration suite
 
 ---
 
-## Testing Two-Tab & Two-Device Scenarios
+## Deployment
 
-### 1. Multi-Account Isolation & Profile PIN / Passkey Lock
-1. Create **Account A** with an optional **Profile PIN** (and/or **WebAuthn Passkey**), keeping *Seed sample ECDSA-signed chats* checked.
-2. Open **Security & DB Isolation** to confirm `app_profile_<idA>` is `OPEN (ACTIVE)` and encrypted at rest (`AES-256-GCM`).
-3. Click **+ New** in the left sidebar to create **Account B**. Notice `app_profile_<idA>` immediately transitions to `CLOSED`, in-memory signals clear, and `app_profile_<idB>` mounts with completely separate chats.
-4. Click **Account A** in the sidebar — you are prompted for its Profile PIN / Passkey before `app_profile_<idA>` can mount.
-
-### 2. Encrypted `.enc` Backup & Restore
-1. Open **Backup & Restore**, set a passphrase under **Back Up Active Account**, and download the `.enc` file.
-2. Drag and drop the `.enc` file into **Restore Account from Backup** (either in an incognito window, a second browser, or after deleting the original account in *Security & DB Isolation*).
-3. Test entering a wrong passphrase first to verify clean `AES-GCM` authentication error handling, then enter the right passphrase to restore and mount the isolated `app_profile_<accountId>` database.
-
-### 3. Peer-to-Peer WebRTC Device Transfer
-1. Open a **second browser tab** (e.g., an Incognito window or second device on the same Wi-Fi visiting `http://<your-lan-ip>:5173`).
-2. On the **Receiving Tab**, go to **Device Transfer (P2P)** → **Receive Account** → click **Generate Pairing Code & Wait** (displays a 6-digit code like `739-204` and QR code).
-3. On the **Sending Tab** (with an unlocked account), go to **Device Transfer (P2P)** → **Send Active Account**, enter the pairing code + a transfer encryption passphrase, and click **Pair & Stream Encrypted Backup**.
-4. Watch the live chunked progress bar verify the **SHA-256** digest over WebRTC DataChannels, then enter the passphrase on the Receiving Tab to decrypt and mount the account in its own isolated IndexedDB.
-5. *(Serverless test)*: Switch the transport toggle to **Manual Copy-Paste SDP (Serverless Fallback)** to transfer directly between two tabs even when `server/signaling.ts` is stopped!
+See **[DEPLOYMENT.md](./DEPLOYMENT.md)** for step-by-step instructions to deploy to **Cloudflare Pages** (`https://messaging.noohabdulaal.com`) and **Cloudflare Workers + Durable Objects** (`wss://relay.messaging.noohabdulaal.com` or same-origin `/ws-signaling`).
 
 ---
 
-## Architecture
+## Project Structure
 
-- `src/crypto/` — Pure Web Crypto API key generation (`ECDSA`/`ECDH`), PBKDF2 + AES-GCM vault wrapping, native `CompressionStream`/`DecompressionStream` (`gzip`), `.enc` binary container format, and WebAuthn Passkey helper.
-- `src/storage/` — Lightweight account registry (`quietbox_account_registry`), isolated per-account IndexedDB session manager (`app_profile_<accountId>`), `navigator.storage.persist()` helper, and backup serializer/validator.
-- `src/transfer/` — 16KB–64KB binary chunk encoder/reassembler, `bufferedAmount` backpressure controller, QR SVG generator, WebSocket signaling client, and WebRTC `RTCPeerConnection`/`RTCDataChannel` engine.
-- `src/state/` & `src/components/` — Fine-grained SolidJS reactive store and UI views (strictly zero prop destructuring).
-- `server/signaling.ts` — Minimal zero-storage Node.js `ws` signaling relay.
+- `src/crypto/` — Native Web Crypto API identity keys, challenge/upload signing, PIN vault cipher, gzip compression, `.enc` backup format, file encryption, and WebAuthn Passkeys.
+- `src/storage/` — Account registry (`messaging_account_registry`), isolated per-account IndexedDB sessions (`app_profile_<accountId>`), persistent storage helper, and backup manager.
+- `src/transfer/` — Live messaging + auto-sync client (`BroadcastChannel` + WebSocket), WebRTC chunked transfer engine, QR SVG generator, and signaling client.
+- `src/state/` & `src/components/` — Fine-grained SolidJS reactive store and minimal UI.
+- `server/signaling.ts` — Local Node.js relay mirroring the Cloudflare Worker protocol.
+- `worker/` — Cloudflare Worker + Durable Object (WebSocket Hibernation API, SQLite offline queue & key pinning, optional R2 binding).
+- `public/` — Cloudflare Pages `_headers` and `_redirects`.
+- `tests/` — Vitest suite verifying crypto, isolation, backups, WebRTC framing, auth, offline queue, sync isolation, and authenticated `/blob/:id` uploads.

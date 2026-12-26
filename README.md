@@ -59,7 +59,7 @@ Starts both:
 
 ## Deployment
 
-See **[DEPLOYMENT.md](./DEPLOYMENT.md)** for step-by-step instructions to deploy to **Cloudflare Pages** (`https://messaging.noohabdulaal.com`) and **Cloudflare Workers + Durable Objects** (`wss://relay.messaging.noohabdulaal.com` or same-origin `/ws-signaling`).
+See **[DEPLOYMENT.md](./DEPLOYMENT.md)** for step-by-step instructions to deploy to **Cloudflare Pages** (`https://messaging.noohabdulaal.com`) and **Cloudflare Workers + Durable Objects** (`wss://messaging-relay.noohabdulaal.com` or same-origin `/ws-signaling`).
 
 ---
 

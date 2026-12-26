@@ -2,7 +2,7 @@
 
 This guide deploys **Messaging** using a **Cloudflare-only** setup:
 - **Frontend:** Cloudflare Pages → `https://messaging.noohabdulaal.com`
-- **Relay (WebSocket + WebRTC signaling + encrypted drops):** Cloudflare Worker + Durable Objects (WebSocket Hibernation API + SQLite) → `wss://relay.messaging.noohabdulaal.com`
+- **Relay (WebSocket + WebRTC signaling + encrypted drops):** Cloudflare Worker + Durable Objects (WebSocket Hibernation API + SQLite) → `wss://messaging-relay.noohabdulaal.com`
 
 All user identity keys, chats, groups, voice notes, files, and `.enc` backups live **100% locally in the browser's isolated IndexedDB** (`app_profile_<accountId>`). The relay only holds public keys (`code_owners`), temporary E2E-encrypted offline messages (14-day TTL, deleted on `chat-ack`), and temporary blind ciphertext file drops (7-day TTL).
 
@@ -15,7 +15,7 @@ All user identity keys, chats, groups, voice notes, files, and `.enc` backups li
 
 ---
 
-## 2. Deploy the Relay Worker (`wss://relay.messaging.noohabdulaal.com`)
+## 2. Deploy the Relay Worker (`wss://messaging-relay.noohabdulaal.com`)
 
 ```bash
 cd worker
@@ -26,13 +26,13 @@ npx wrangler deploy
 What this does:
 - Deploys `worker/src/index.ts` with the `RelayRoom` Durable Object (SQLite-backed, WebSocket Hibernation API enabled).
 - Enables **ECDSA challenge-response auth + key pinning**, **offline message queue**, **same-account live sync**, and **ECDSA-authenticated `PUT /blob/:id`** blind encrypted file drops (up to **1.5 MB** in SQLite by default).
-- Automatically attaches the custom domain `relay.messaging.noohabdulaal.com` with TLS (`wss://` and `https://`).
+- Automatically attaches the custom domain `messaging-relay.noohabdulaal.com` with TLS (`wss://` and `https://`).
 
 > **Note:** On the Cloudflare **Free plan**, Durable Objects with SQLite work immediately (up to 100k requests/day). For higher usage, upgrade to the Workers Paid plan (\$5/mo).
 
 Verify it's live:
 ```bash
-curl https://relay.messaging.noohabdulaal.com/health
+curl https://messaging-relay.noohabdulaal.com/health
 ```
 Expected response:
 ```json
@@ -67,14 +67,14 @@ Without R2, offline blind encrypted file/voice drops are stored in Durable Objec
    - **Build command:** `npm run build`
    - **Build output directory:** `dist`
 4. Under **Settings → Environment variables**, add (before building — Vite bakes `VITE_*` vars at build time):
-   - `VITE_SIGNALING_URL` = `wss://relay.messaging.noohabdulaal.com`
+   - `VITE_SIGNALING_URL` = `wss://messaging-relay.noohabdulaal.com`
 5. Under **Custom domains**, add **`messaging.noohabdulaal.com`** and activate it.
 6. Trigger a redeploy if you added `VITE_SIGNALING_URL` after the first build.
 
 ### Option B — Direct CLI Upload
 ```powershell
 # From project root (Windows PowerShell)
-$env:VITE_SIGNALING_URL = "wss://relay.messaging.noohabdulaal.com"
+$env:VITE_SIGNALING_URL = "wss://messaging-relay.noohabdulaal.com"
 npm run build
 npx wrangler pages deploy dist --project-name=noohabdulaal-messaging
 ```

@@ -72,11 +72,20 @@ export function AccountSidebar(props: AccountSidebarProps) {
                       class="avatar"
                       style={{ 'background-color': acct.avatarColor }}
                     >
-                      {getInitials(acct.displayName)}
+                      <Show
+                        when={acct.avatarDataUrl}
+                        fallback={getInitials(acct.displayName)}
+                      >
+                        {(src) => (
+                          <img class="avatar-img" src={src()} alt={acct.displayName} />
+                        )}
+                      </Show>
                     </div>
                     <div class="account-item-info">
                       <span class="account-item-name">{acct.displayName}</span>
-                      <span class="account-item-handle">{acct.handle}</span>
+                      <span class="account-item-handle">
+                        {acct.statusText || acct.handle}
+                      </span>
                     </div>
                     <Show when={(acct.hasPin || acct.hasPasskey) && !isMounted()}>
                       <span class="account-lock" title="Locked">●</span>

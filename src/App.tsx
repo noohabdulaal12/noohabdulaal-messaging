@@ -87,6 +87,13 @@ export function App() {
             >
               {(identity) => (
                 <div class="topbar-identity">
+                  <Show when={identity().avatarDataUrl}>
+                    {(src) => (
+                      <div class="avatar avatar-xs">
+                        <img class="avatar-img" src={src()} alt={identity().displayName} />
+                      </div>
+                    )}
+                  </Show>
                   <span
                     class="relay-dot"
                     classList={{

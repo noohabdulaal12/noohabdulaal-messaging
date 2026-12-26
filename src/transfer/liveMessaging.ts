@@ -15,13 +15,17 @@ export interface LiveChatPacket {
     | 'group-invite'
     | 'group-message'
     | 'group-update'
-    | 'message-delete';
+    | 'message-delete'
+    | 'profile-update';
   messageId: string;
   toFriendCode: string;
   fromFriendCode: string;
   fromName: string;
   fromHandle: string;
   fromAvatarColor: string;
+  fromAvatarDataUrl?: string;
+  fromBio?: string;
+  fromStatusText?: string;
   fromSigningPublicJwk: JsonWebKey;
   fromEncryptionPublicJwk?: JsonWebKey;
   /** Plaintext fallback only if recipient has never registered an ECDH public key on the relay. */
@@ -745,7 +749,8 @@ export class LiveMessenger {
       pkt.type === 'group-invite' ||
       pkt.type === 'group-message' ||
       pkt.type === 'group-update' ||
-      pkt.type === 'message-delete';
+      pkt.type === 'message-delete' ||
+      pkt.type === 'profile-update';
 
     if (
       !isSupportedType ||
@@ -756,7 +761,8 @@ export class LiveMessenger {
         !hasEncrypted &&
         pkt.type !== 'group-invite' &&
         pkt.type !== 'group-update' &&
-        pkt.type !== 'message-delete') ||
+        pkt.type !== 'message-delete' &&
+        pkt.type !== 'profile-update') ||
       typeof pkt.timestamp !== 'number' ||
       typeof pkt.signature !== 'string' ||
       !pkt.fromSigningPublicJwk

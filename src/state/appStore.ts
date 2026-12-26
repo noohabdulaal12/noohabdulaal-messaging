@@ -1222,6 +1222,9 @@ async function saveIncomingAttachmentMessage(options: {
   fromName: string;
   fromHandle: string;
   fromAvatarColor: string;
+  fromAvatarDataUrl?: string;
+  fromBio?: string;
+  fromStatusText?: string;
   fromEncryptionPublicJwk?: JsonWebKey;
   timestamp: number;
   content: string;
@@ -1255,6 +1258,9 @@ async function saveIncomingAttachmentMessage(options: {
       peerHandle: options.fromHandle || `@${options.fromFriendCode}`,
       peerFriendCode: options.fromFriendCode,
       peerEncryptionPublicJwk: options.fromEncryptionPublicJwk,
+      peerAvatarDataUrl: options.fromAvatarDataUrl,
+      peerBio: options.fromBio,
+      peerStatusText: options.fromStatusText,
       avatarColor: color,
       lastMessagePreview: preview,
       createdAt: options.timestamp,
@@ -1263,8 +1269,15 @@ async function saveIncomingAttachmentMessage(options: {
   } else {
     targetChat = {
       ...targetChat,
+      peerName: options.fromName || targetChat.peerName,
       peerEncryptionPublicJwk:
         options.fromEncryptionPublicJwk ?? targetChat.peerEncryptionPublicJwk,
+      peerAvatarDataUrl: options.fromAvatarDataUrl ?? targetChat.peerAvatarDataUrl,
+      peerBio: options.fromBio !== undefined ? options.fromBio : targetChat.peerBio,
+      peerStatusText:
+        options.fromStatusText !== undefined
+          ? options.fromStatusText
+          : targetChat.peerStatusText,
       lastMessagePreview: preview,
       updatedAt: Math.max(targetChat.updatedAt, options.timestamp),
     };
@@ -1598,6 +1611,61 @@ async function handleIncomingLiveMessage(packet: LiveChatPacket) {
   const session = activeDbSession;
   const identity = activeIdentity();
   if (!session || !identity || !session.isOpen()) return;
+
+  // --- Handle Peer Profile Update (avatar, display name, bio, status) ---
+  if (packet.type === 'profile-update') {
+    const validSig = await verifyMessageSignature(
+      `profile-update:${packet.fromFriendCode}`,
+      packet.timestamp,
+      packet.signature,
+      packet.fromSigningPublicJwk
+    );
+    if (!validSig) return;
+
+    const fromNorm = normalizeFriendCode(packet.fromFriendCode);
+    const allChats = await session.listChats();
+    let anyUpdated = false;
+
+    for (const c of allChats) {
+      if (!c.isGroup && normalizeFriendCode(c.peerFriendCode) === fromNorm) {
+        await session.saveChat({
+          ...c,
+          peerName: packet.fromName || c.peerName,
+          peerHandle: packet.fromHandle || c.peerHandle,
+          peerAvatarDataUrl: packet.fromAvatarDataUrl ?? c.peerAvatarDataUrl,
+          peerBio: packet.fromBio !== undefined ? packet.fromBio : c.peerBio,
+          peerStatusText:
+            packet.fromStatusText !== undefined
+              ? packet.fromStatusText
+              : c.peerStatusText,
+        });
+        anyUpdated = true;
+      } else if (c.isGroup && c.groupMembers) {
+        const hasMember = c.groupMembers.some(
+          (m) => normalizeFriendCode(m.friendCode) === fromNorm
+        );
+        if (hasMember) {
+          const updatedMembers = c.groupMembers.map((m) =>
+            normalizeFriendCode(m.friendCode) === fromNorm
+              ? {
+                  ...m,
+                  name: packet.fromName || m.name,
+                  handle: packet.fromHandle || m.handle,
+                  avatarDataUrl: packet.fromAvatarDataUrl ?? m.avatarDataUrl,
+                }
+              : m
+          );
+          await session.saveChat({ ...c, groupMembers: updatedMembers });
+          anyUpdated = true;
+        }
+      }
+    }
+
+    if (anyUpdated) {
+      setChats(await session.listChats());
+    }
+    return;
+  }
 
   // --- Handle Group Member Update / Key Rotation ---
   if (packet.type === 'group-update') {
@@ -2002,6 +2070,9 @@ async function handleIncomingLiveMessage(packet: LiveChatPacket) {
     fromName: packet.fromName,
     fromHandle: packet.fromHandle,
     fromAvatarColor: packet.fromAvatarColor,
+    fromAvatarDataUrl: packet.fromAvatarDataUrl,
+    fromBio: packet.fromBio,
+    fromStatusText: packet.fromStatusText,
     fromEncryptionPublicJwk: packet.fromEncryptionPublicJwk,
     timestamp: packet.timestamp,
     content: decodedContent,
@@ -2442,6 +2513,9 @@ export async function sendChatMessageAction(
           fromName: identity.displayName,
           fromHandle: identity.handle,
           fromAvatarColor: identity.avatarColor,
+          fromAvatarDataUrl: identity.avatarDataUrl,
+          fromBio: identity.bio,
+          fromStatusText: identity.statusText,
           fromSigningPublicJwk: identity.signingPublicJwk,
           fromEncryptionPublicJwk: identity.encryptionPublicJwk,
           content: encryptedPayload ? undefined : trimmed,
@@ -2459,6 +2533,9 @@ export async function sendChatMessageAction(
         fromName: identity.displayName,
         fromHandle: identity.handle,
         fromAvatarColor: identity.avatarColor,
+        fromAvatarDataUrl: identity.avatarDataUrl,
+        fromBio: identity.bio,
+        fromStatusText: identity.statusText,
         fromSigningPublicJwk: identity.signingPublicJwk,
         fromEncryptionPublicJwk: identity.encryptionPublicJwk,
         content: encryptedPayload ? undefined : trimmed,
@@ -2561,6 +2638,108 @@ export async function restoreAccountBackupAction(
   }
 
   return result;
+}
+
+export async function updateActiveProfileAction(updates: {
+  displayName?: string;
+  bio?: string;
+  statusText?: string;
+  avatarDataUrl?: string | null;
+}) {
+  const session = activeDbSession;
+  const identity = activeIdentity();
+  const entry = activeRegistryEntry();
+  if (!session || !identity || !entry) {
+    throw new Error('No active unlocked account.');
+  }
+
+  const nextName =
+    updates.displayName !== undefined && updates.displayName.trim()
+      ? updates.displayName.trim().slice(0, 40)
+      : identity.displayName;
+  const nextBio =
+    updates.bio !== undefined ? updates.bio.trim().slice(0, 140) : identity.bio;
+  const nextStatus =
+    updates.statusText !== undefined
+      ? updates.statusText.trim().slice(0, 60)
+      : identity.statusText;
+  const nextAvatar =
+    updates.avatarDataUrl === null
+      ? undefined
+      : updates.avatarDataUrl !== undefined
+        ? updates.avatarDataUrl
+        : identity.avatarDataUrl;
+
+  const updatedIdentity: AccountIdentityProfile = {
+    ...identity,
+    displayName: nextName,
+    bio: nextBio,
+    statusText: nextStatus,
+    avatarDataUrl: nextAvatar,
+  };
+
+  const updatedEntry: AccountRegistryEntry = {
+    ...entry,
+    displayName: nextName,
+    bio: nextBio,
+    statusText: nextStatus,
+    avatarDataUrl: nextAvatar,
+  };
+
+  await session.saveIdentity(updatedIdentity);
+  await upsertRegisteredAccount(updatedEntry);
+  const allAccounts = await listRegisteredAccounts();
+
+  batch(() => {
+    setActiveIdentity(updatedIdentity);
+    setActiveRegistryEntry(updatedEntry);
+    setAccounts(allAccounts);
+  });
+
+  // Broadcast signed profile-update to all direct contacts & group members
+  const now = Date.now();
+  const sig = await signMessageContent(
+    `profile-update:${updatedIdentity.friendCode}`,
+    now,
+    updatedIdentity.signingPrivateJwk
+  );
+
+  const ownNorm = normalizeFriendCode(updatedIdentity.friendCode);
+  const peerCodes = new Set<string>();
+  const allChats = await session.listChats();
+  for (const c of allChats) {
+    if (c.isGroup && c.groupMembers) {
+      for (const m of c.groupMembers) {
+        const norm = normalizeFriendCode(m.friendCode);
+        if (norm && norm !== ownNorm) peerCodes.add(m.friendCode);
+      }
+    } else if (!c.isGroup && c.peerFriendCode) {
+      const norm = normalizeFriendCode(c.peerFriendCode);
+      if (norm && norm !== ownNorm) peerCodes.add(c.peerFriendCode);
+    }
+  }
+
+  for (const code of peerCodes) {
+    liveMessenger.send({
+      type: 'profile-update',
+      messageId: `prof_${bytesToHex(randomBytes(6))}`,
+      toFriendCode: code,
+      fromFriendCode: updatedIdentity.friendCode,
+      fromName: updatedIdentity.displayName,
+      fromHandle: updatedIdentity.handle,
+      fromAvatarColor: updatedIdentity.avatarColor,
+      fromAvatarDataUrl: updatedIdentity.avatarDataUrl,
+      fromBio: updatedIdentity.bio,
+      fromStatusText: updatedIdentity.statusText,
+      fromSigningPublicJwk: updatedIdentity.signingPublicJwk,
+      fromEncryptionPublicJwk: updatedIdentity.encryptionPublicJwk,
+      timestamp: now,
+      signature: sig,
+    });
+  }
+
+  await refreshStorageEstimate();
+  showToast('success', 'Profile updated');
 }
 
 export async function updateActiveAccountPinAction(newPin: string | null) {

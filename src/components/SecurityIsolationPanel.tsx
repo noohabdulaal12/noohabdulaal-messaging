@@ -1,6 +1,7 @@
-import { createSignal, For, Show } from 'solid-js';
+import { createEffect, createSignal, For, Show } from 'solid-js';
 import { getProfileDbName } from '../storage/profileDb';
 import { REGISTRY_DB_NAME } from '../storage/registryDb';
+import { resizeImageToAvatarDataUrl } from '../utils/avatar';
 import {
   accounts,
   activeDbName,
@@ -15,6 +16,7 @@ import {
   showToast,
   storageState,
   updateActiveAccountPinAction,
+  updateActiveProfileAction,
   verifyActiveAccountPasskeyTestAction,
   webAuthnInfo,
 } from '../state/appStore';
@@ -31,6 +33,54 @@ export function SecurityIsolationPanel() {
   const [pinBusy, setPinBusy] = createSignal(false);
   const [passkeyBusy, setPasskeyBusy] = createSignal(false);
   const [confirmDelete, setConfirmDelete] = createSignal(false);
+
+  // Profile editor fields
+  const [editName, setEditName] = createSignal('');
+  const [editStatus, setEditStatus] = createSignal('');
+  const [editBio, setEditBio] = createSignal('');
+  const [profileBusy, setProfileBusy] = createSignal(false);
+  let avatarInputRef: HTMLInputElement | undefined;
+
+  createEffect(() => {
+    const id = activeIdentity();
+    if (id) {
+      setEditName(id.displayName);
+      setEditStatus(id.statusText ?? '');
+      setEditBio(id.bio ?? '');
+    }
+  });
+
+  const handleAvatarSelected = async (e: Event) => {
+    const input = e.currentTarget as HTMLInputElement;
+    const file = input.files?.[0];
+    input.value = '';
+    if (!file) return;
+    setProfileBusy(true);
+    try {
+      const dataUrl = await resizeImageToAvatarDataUrl(file);
+      await updateActiveProfileAction({ avatarDataUrl: dataUrl });
+    } catch (err) {
+      showToast('error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setProfileBusy(false);
+    }
+  };
+
+  const handleSaveProfile = async (e: SubmitEvent) => {
+    e.preventDefault();
+    setProfileBusy(true);
+    try {
+      await updateActiveProfileAction({
+        displayName: editName(),
+        statusText: editStatus(),
+        bio: editBio(),
+      });
+    } catch (err) {
+      showToast('error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setProfileBusy(false);
+    }
+  };
 
   const handleSavePin = async (e: SubmitEvent) => {
     e.preventDefault();
@@ -93,6 +143,100 @@ export function SecurityIsolationPanel() {
         >
           {(identity) => (
             <div class="settings-sections">
+              <section class="settings-group" style={{ 'border-top': 'none', 'padding-top': '0' }}>
+                <h3>Profile</h3>
+                <div class="profile-avatar-row">
+                  <div
+                    class="avatar avatar-lg"
+                    style={{ 'background-color': identity().avatarColor, margin: '0' }}
+                  >
+                    <Show
+                      when={identity().avatarDataUrl}
+                      fallback={identity().displayName.slice(0, 2).toUpperCase()}
+                    >
+                      {(src) => (
+                        <img class="avatar-img" src={src()} alt={identity().displayName} />
+                      )}
+                    </Show>
+                  </div>
+                  <div class="row-actions">
+                    <input
+                      ref={avatarInputRef}
+                      type="file"
+                      accept="image/*"
+                      style={{ display: 'none' }}
+                      onChange={(e) => void handleAvatarSelected(e)}
+                    />
+                    <button
+                      type="button"
+                      class="btn btn-secondary btn-sm"
+                      disabled={profileBusy()}
+                      onClick={() => avatarInputRef?.click()}
+                    >
+                      Change photo
+                    </button>
+                    <Show when={identity().avatarDataUrl}>
+                      <button
+                        type="button"
+                        class="btn btn-ghost btn-sm"
+                        disabled={profileBusy()}
+                        onClick={() =>
+                          void updateActiveProfileAction({ avatarDataUrl: null })
+                        }
+                      >
+                        Remove
+                      </button>
+                    </Show>
+                  </div>
+                </div>
+
+                <form class="form-stack" onSubmit={(e) => void handleSaveProfile(e)}>
+                  <div class="form-grid-2">
+                    <label class="field">
+                      <span>Display name</span>
+                      <input
+                        type="text"
+                        maxLength={40}
+                        value={editName()}
+                        onInput={(e) => setEditName(e.currentTarget.value)}
+                        required
+                      />
+                    </label>
+                    <label class="field">
+                      <span>Status</span>
+                      <input
+                        type="text"
+                        maxLength={60}
+                        placeholder="e.g. Available, Busy, At work"
+                        value={editStatus()}
+                        onInput={(e) => setEditStatus(e.currentTarget.value)}
+                      />
+                    </label>
+                  </div>
+
+                  <label class="field">
+                    <span>Description / Bio</span>
+                    <input
+                      type="text"
+                      maxLength={140}
+                      placeholder="Short description about you"
+                      value={editBio()}
+                      onInput={(e) => setEditBio(e.currentTarget.value)}
+                    />
+                  </label>
+
+                  <div>
+                    <button
+                      type="submit"
+                      class="btn btn-primary btn-sm"
+                      disabled={profileBusy()}
+                    >
+                      {profileBusy() ? 'Saving...' : 'Save profile'}
+                    </button>
+                  </div>
+                </form>
+              </section>
+
               <section class="settings-group">
                 <h3>Account</h3>
                 <div class="kv-list">

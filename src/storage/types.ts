@@ -7,6 +7,9 @@ export interface AccountRegistryEntry {
   handle: string;
   friendCode: string;
   avatarColor: string;
+  avatarDataUrl?: string;
+  bio?: string;
+  statusText?: string;
   publicKeyFingerprint: string;
   hasPin: boolean;
   wrappedVaultKey?: WrappedVaultKeyRecord;
@@ -22,6 +25,9 @@ export interface AccountIdentityProfile {
   handle: string;
   friendCode: string;
   avatarColor: string;
+  avatarDataUrl?: string;
+  bio?: string;
+  statusText?: string;
   publicKeyFingerprint: string;
   signingPublicJwk: JsonWebKey;
   signingPrivateJwk: JsonWebKey;
@@ -35,6 +41,7 @@ export interface GroupMember {
   name: string;
   handle?: string;
   avatarColor?: string;
+  avatarDataUrl?: string;
   isAdmin?: boolean;
 }
 
@@ -44,6 +51,9 @@ export interface ChatThread {
   peerHandle: string;
   peerFriendCode: string;
   peerEncryptionPublicJwk?: JsonWebKey;
+  peerAvatarDataUrl?: string;
+  peerBio?: string;
+  peerStatusText?: string;
   avatarColor: string;
   lastMessagePreview: string;
   createdAt: number;

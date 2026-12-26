@@ -89,8 +89,9 @@ export function ChatWorkspace() {
   // Mobile chat pane toggle: false = show chat list, true = show open conversation
   const [mobileShowMessages, setMobileShowMessages] = createSignal(false);
 
-  // Group management drawer state
+  // Group / peer info drawer state
   const [showGroupInfo, setShowGroupInfo] = createSignal(false);
+  const [showPeerInfo, setShowPeerInfo] = createSignal(false);
   const [addMemberCode, setAddMemberCode] = createSignal('');
   const [groupBusy, setGroupBusy] = createSignal(false);
 
@@ -409,6 +410,7 @@ export function ChatWorkspace() {
                   classList={{ active: selectedChatId() === chat.id }}
                   onClick={() => {
                     setShowGroupInfo(false);
+                    setShowPeerInfo(false);
                     setMobileShowMessages(true);
                     void selectChatThread(chat.id);
                   }}
@@ -417,7 +419,14 @@ export function ChatWorkspace() {
                     class="avatar avatar-sm"
                     style={{ 'background-color': chat.avatarColor }}
                   >
-                    {chat.peerName.slice(0, 2).toUpperCase()}
+                    <Show
+                      when={!chat.isGroup && chat.peerAvatarDataUrl}
+                      fallback={chat.peerName.slice(0, 2).toUpperCase()}
+                    >
+                      {(src) => (
+                        <img class="avatar-img" src={src()} alt={chat.peerName} />
+                      )}
+                    </Show>
                   </div>
                   <div class="thread-item-body">
                     <div class="thread-item-top">
@@ -458,14 +467,31 @@ export function ChatWorkspace() {
                     class="avatar avatar-sm"
                     style={{ 'background-color': chat().avatarColor }}
                   >
-                    {chat().peerName.slice(0, 2).toUpperCase()}
+                    <Show
+                      when={!chat().isGroup && chat().peerAvatarDataUrl}
+                      fallback={chat().peerName.slice(0, 2).toUpperCase()}
+                    >
+                      {(src) => (
+                        <img class="avatar-img" src={src()} alt={chat().peerName} />
+                      )}
+                    </Show>
                   </div>
                   <div>
                     <div class="chat-peer-name">{chat().peerName}</div>
                     <div class="muted-xs">
                       <Show
                         when={chat().isGroup}
-                        fallback={`#${chat().peerFriendCode}`}
+                        fallback={
+                          <button
+                            type="button"
+                            class="link-btn muted-xs"
+                            onClick={() => setShowPeerInfo((v) => !v)}
+                          >
+                            {chat().peerStatusText
+                              ? `${chat().peerStatusText} · #${chat().peerFriendCode}`
+                              : `#${chat().peerFriendCode}`}
+                          </button>
+                        }
                       >
                         <button
                           type="button"
@@ -514,6 +540,38 @@ export function ChatWorkspace() {
                   </button>
                 </div>
               </div>
+
+              <Show when={!chat().isGroup && showPeerInfo()}>
+                <div class="group-drawer">
+                  <div class="peer-info-row">
+                    <div
+                      class="avatar"
+                      style={{ 'background-color': chat().avatarColor }}
+                    >
+                      <Show
+                        when={chat().peerAvatarDataUrl}
+                        fallback={chat().peerName.slice(0, 2).toUpperCase()}
+                      >
+                        {(src) => (
+                          <img class="avatar-img" src={src()} alt={chat().peerName} />
+                        )}
+                      </Show>
+                    </div>
+                    <div class="peer-info-meta">
+                      <strong>{chat().peerName}</strong>
+                      <span class="muted-xs">
+                        {chat().peerHandle} · #{chat().peerFriendCode}
+                      </span>
+                      <Show when={chat().peerStatusText}>
+                        <span class="muted-xs">Status: {chat().peerStatusText}</span>
+                      </Show>
+                      <Show when={chat().peerBio}>
+                        <span class="muted">{chat().peerBio}</span>
+                      </Show>
+                    </div>
+                  </div>
+                </div>
+              </Show>
 
               <Show when={chat().isGroup && showGroupInfo()}>
                 <div class="group-drawer">

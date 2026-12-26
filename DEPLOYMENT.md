@@ -30,9 +30,9 @@ What this does:
 
 > **Note:** On the Cloudflare **Free plan**, Durable Objects with SQLite work immediately (up to 100k requests/day). For higher usage, upgrade to the Workers Paid plan (\$5/mo).
 
-Verify it's live:
-```bash
-curl https://messaging-relay.noohabdulaal.com/health
+Verify it's live (use `curl.exe` on Windows PowerShell):
+```powershell
+curl.exe https://messaging-relay.noohabdulaal.com/health
 ```
 Expected response:
 ```json
@@ -66,10 +66,13 @@ Without R2, offline blind encrypted file/voice drops are stored in Durable Objec
    - **Framework preset:** `None` (or `Vite`)
    - **Build command:** `npm run build`
    - **Build output directory:** `dist`
-4. Under **Settings → Environment variables**, add (before building — Vite bakes `VITE_*` vars at build time):
-   - `VITE_SIGNALING_URL` = `wss://messaging-relay.noohabdulaal.com`
+4. Set `VITE_SIGNALING_URL` in **Cloudflare Dashboard → Workers & Pages → your Pages project (`noohabdulaal-messaging`) → Settings → Variables and Secrets** *(older UI: Environment variables)*:
+   - Click **+ Add** (under **Production** — and optionally **Preview**).
+   - **Variable name:** `VITE_SIGNALING_URL`
+   - **Value:** `wss://messaging-relay.noohabdulaal.com`
+   - Click **Save** *(Vite bakes `VITE_*` variables into the bundle at **build time**, not runtime)*.
 5. Under **Custom domains**, add **`messaging.noohabdulaal.com`** and activate it.
-6. Trigger a redeploy if you added `VITE_SIGNALING_URL` after the first build.
+6. If you added `VITE_SIGNALING_URL` *after* the first build, go to **Deployments → (⋮) next to latest deployment → Retry deployment** so the variable gets baked into `dist/`.
 
 ### Option B — Direct CLI Upload
 ```powershell

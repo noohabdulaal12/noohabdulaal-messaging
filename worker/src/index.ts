@@ -337,6 +337,11 @@ export class RelayRoom implements DurableObject {
         data BLOB NOT NULL,
         created_at INTEGER NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS retired_codes (
+        code TEXT PRIMARY KEY,
+        retired_at INTEGER NOT NULL
+      );
     `);
 
     // Migrate legacy table where `id` alone was PRIMARY KEY (which dropped group offline copies)
@@ -379,6 +384,25 @@ export class RelayRoom implements DurableObject {
       `DELETE FROM encrypted_blobs WHERE created_at < ?`,
       now - BLOB_TTL_MS
     );
+  }
+
+  private isCodeRetired(code: string): boolean {
+    this.ensureSchema();
+    const rows = this.ctx.storage.sql
+      .exec<{ code: string }>(`SELECT code FROM retired_codes WHERE code = ?`, code)
+      .toArray();
+    return rows.length > 0;
+  }
+
+  private retireCode(code: string) {
+    this.ensureSchema();
+    this.ctx.storage.sql.exec(
+      `INSERT OR REPLACE INTO retired_codes (code, retired_at) VALUES (?, ?)`,
+      code,
+      Date.now()
+    );
+    this.ctx.storage.sql.exec(`DELETE FROM code_owners WHERE code = ?`, code);
+    this.ctx.storage.sql.exec(`DELETE FROM offline_messages WHERE to_code = ?`, code);
   }
 
   private getCodeOwner(code: string): {
@@ -672,6 +696,14 @@ export class RelayRoom implements DurableObject {
         return;
       }
 
+      if (this.isCodeRetired(code)) {
+        safeSend(ws, {
+          type: 'error',
+          message: 'This friend code has been permanently retired.',
+        });
+        return;
+      }
+
       const nonce = randomHex(32);
       this.pendingAuthBySocket.set(ws, {
         code,
@@ -715,6 +747,14 @@ export class RelayRoom implements DurableObject {
         return;
       }
 
+      if (this.isCodeRetired(code)) {
+        safeSend(ws, {
+          type: 'error',
+          message: 'This friend code has been permanently retired.',
+        });
+        return;
+      }
+
       const existingOwner = this.getCodeOwner(code);
       if (existingOwner && existingOwner.thumbprint !== thumbprint) {
         safeSend(ws, {
@@ -741,6 +781,17 @@ export class RelayRoom implements DurableObject {
 
     if (type === 'chat-lookup') {
       const code = normalizeCode(String(msg.code ?? ''));
+      if (code && this.isCodeRetired(code)) {
+        safeSend(ws, {
+          type: 'chat-peer-key',
+          code,
+          online: false,
+          retired: true,
+          signingPublicJwk: null,
+          encryptionPublicJwk: null,
+        });
+        return;
+      }
       const owner = code ? this.getCodeOwner(code) : null;
       let online = false;
       if (code) {
@@ -767,6 +818,27 @@ export class RelayRoom implements DurableObject {
       return;
     }
 
+    if (type === 'chat-retire') {
+      const meta = this.getMeta(ws);
+      const code = normalizeCode(String(msg.code ?? meta.chatCode ?? ''));
+      if (!code || meta.chatCode !== code) {
+        safeSend(ws, {
+          type: 'error',
+          message: 'Only the authenticated owner can retire a friend code.',
+        });
+        return;
+      }
+      this.retireCode(code);
+      for (const sock of this.ctx.getWebSockets()) {
+        const sm = this.getMeta(sock);
+        if (sm.chatCode === code) {
+          this.setMeta(sock, { ...sm, chatCode: undefined });
+        }
+      }
+      safeSend(ws, { type: 'chat-retired', code });
+      return;
+    }
+
     if (type === 'chat-ack') {
       const meta = this.getMeta(ws);
       const messageId = String(msg.messageId ?? '').trim();
@@ -785,6 +857,17 @@ export class RelayRoom implements DurableObject {
         typeof pkt?.messageId === 'string' && pkt.messageId.trim()
           ? pkt.messageId.trim()
           : crypto.randomUUID();
+
+      if (this.isCodeRetired(toCode)) {
+        safeSend(ws, {
+          type: 'chat-rejected',
+          reason: 'retired',
+          messageId,
+          toCode,
+          message: `Account #${toCode} was permanently deleted.`,
+        });
+        return;
+      }
 
       // Security: never accept or queue messages for unregistered / non-existent friend codes.
       // Otherwise an attacker could later register that code and read queued messages.

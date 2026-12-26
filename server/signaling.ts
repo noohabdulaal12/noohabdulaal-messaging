@@ -57,6 +57,7 @@ type ClientSignalPacket =
   | { type: 'join-room'; code: string }
   | { type: 'signal'; code: string; payload: unknown }
   | { type: 'leave-room'; code?: string }
+  | { type: 'chat-retire'; code?: string }
   | {
       type: 'chat-auth-request';
       code: string;
@@ -155,6 +156,7 @@ export function startSignalingServer(port: number = PORT) {
   const socketToChatCode = new Map<WebSocket, string>();
   const offlineQueueByCode = new Map<string, QueuedChatItem[]>();
   const codeOwners = new Map<string, CodeOwnerRecord>();
+  const retiredCodes = new Set<string>();
   const pendingAuthBySocket = new Map<WebSocket, PendingAuth>();
   const rateStateBySocket = new Map<WebSocket, RateState>();
   const encryptedBlobs = new Map<string, { data: Buffer; createdAt: number }>();
@@ -391,6 +393,13 @@ export function startSignalingServer(port: number = PORT) {
           sendJson(ws, { type: 'error', message: 'Invalid auth request payload.' });
           return;
         }
+        if (retiredCodes.has(code)) {
+          sendJson(ws, {
+            type: 'error',
+            message: 'This friend code has been permanently retired.',
+          });
+          return;
+        }
         const nonce = crypto.randomBytes(32).toString('hex');
         pendingAuthBySocket.set(ws, {
           code,
@@ -428,6 +437,14 @@ export function startSignalingServer(port: number = PORT) {
           thumbprint = await computePublicKeyThumbprint(pending.signingPublicJwk);
         } catch {
           sendJson(ws, { type: 'error', message: 'Invalid signing public key.' });
+          return;
+        }
+
+        if (retiredCodes.has(code)) {
+          sendJson(ws, {
+            type: 'error',
+            message: 'This friend code has been permanently retired.',
+          });
           return;
         }
 
@@ -470,6 +487,17 @@ export function startSignalingServer(port: number = PORT) {
 
       if (msg.type === 'chat-lookup') {
         const code = normalizePairingCode(msg.code || '');
+        if (code && retiredCodes.has(code)) {
+          sendJson(ws, {
+            type: 'chat-peer-key',
+            code,
+            online: false,
+            retired: true,
+            signingPublicJwk: null,
+            encryptionPublicJwk: null,
+          });
+          return;
+        }
         const owner = code ? codeOwners.get(code) : undefined;
         const peers = code ? chatSocketsByCode.get(code) : undefined;
         const online = Boolean(peers && [...peers].some((s) => s !== ws && s.readyState === WebSocket.OPEN));
@@ -547,6 +575,29 @@ export function startSignalingServer(port: number = PORT) {
         return;
       }
 
+      if (msg.type === 'chat-retire') {
+        const ownCode = socketToChatCode.get(ws);
+        const code = normalizePairingCode(msg.code || ownCode || '');
+        if (!code || ownCode !== code) {
+          sendJson(ws, {
+            type: 'error',
+            message: 'Only the authenticated owner can retire a friend code.',
+          });
+          return;
+        }
+        retiredCodes.add(code);
+        codeOwners.delete(code);
+        offlineQueueByCode.delete(code);
+        const sockets = chatSocketsByCode.get(code);
+        if (sockets) {
+          for (const sock of [...sockets]) {
+            unregisterChat(sock);
+          }
+        }
+        sendJson(ws, { type: 'chat-retired', code });
+        return;
+      }
+
       if (msg.type === 'chat-ack') {
         const code = socketToChatCode.get(ws);
         const messageId = String(msg.messageId || '').trim();
@@ -570,6 +621,17 @@ export function startSignalingServer(port: number = PORT) {
           typeof pkt?.messageId === 'string' && pkt.messageId.trim()
             ? pkt.messageId.trim()
             : crypto.randomUUID();
+
+        if (retiredCodes.has(targetCode)) {
+          sendJson(ws, {
+            type: 'chat-rejected',
+            reason: 'retired',
+            messageId,
+            toCode: targetCode,
+            message: `Account #${targetCode} was permanently deleted.`,
+          });
+          return;
+        }
 
         // Security: never accept or queue messages for unregistered / non-existent friend codes.
         if (!codeOwners.has(targetCode)) {

@@ -3225,8 +3225,11 @@ export async function changeFriendCodeAction(
     throw new Error('Another account on this device already uses that friend code.');
   }
 
-  // Check if the code is already claimed by another keypair on the relay
+  // Check if the code is retired or already claimed by another keypair on the relay
   const existingOnRelay = await liveMessenger.lookupPeerKeys(cleanCode);
+  if (existingOnRelay?.retired) {
+    throw new Error('That friend code was permanently retired and cannot be reused.');
+  }
   if (
     existingOnRelay?.signingPublicJwk &&
     (existingOnRelay.signingPublicJwk.x !== identity.signingPublicJwk.x ||
@@ -3466,6 +3469,8 @@ export async function removePasskeyFromActiveAccountAction() {
 
 export async function deleteAccountPermanentlyAction(accountId: string) {
   if (activeDbSession?.accountId === accountId) {
+    // Permanently retire this friend code on the relay and purge queued offline messages
+    await liveMessenger.retireActiveAccount();
     closeAndClearActiveAccount('Deleting account database');
   }
   if (pendingUnlockAccount()?.accountId === accountId) {

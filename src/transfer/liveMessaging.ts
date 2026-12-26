@@ -84,6 +84,7 @@ export interface SelfSyncEnvelope {
 export interface PeerPublicKeys {
   code: string;
   online: boolean;
+  retired?: boolean;
   signingPublicJwk: JsonWebKey | null;
   encryptionPublicJwk: JsonWebKey | null;
 }
@@ -115,6 +116,7 @@ export class LiveMessenger {
   private readonly sessionId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
   private seenIds = new Set<string>();
   private pendingLookups = new Map<string, Array<(keys: PeerPublicKeys | null) => void>>();
+  private pendingRetireResolver: ((retired: boolean) => void) | null = null;
   private onMessage: (packet: LiveChatPacket) => void | Promise<void>;
   private onFileOffer?: (offer: IncomingFileOffer) => void;
   private onSelfSync?: (env: SelfSyncEnvelope) => void;
@@ -157,6 +159,44 @@ export class LiveMessenger {
     this.onRelayError = onRelayError;
     this.onCallSignal = onCallSignal;
     this.onCallUnavailable = onCallUnavailable;
+  }
+
+  public async retireActiveAccount(): Promise<boolean> {
+    if (
+      !this.activeFriendCode ||
+      !this.ws ||
+      this.ws.readyState !== WebSocket.OPEN ||
+      !this.isRegistered
+    ) {
+      return false;
+    }
+    const code = this.activeFriendCode;
+    return new Promise((resolve) => {
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          this.pendingRetireResolver = null;
+          resolve(false);
+        }
+      }, 1500);
+
+      this.pendingRetireResolver = (ok) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(ok);
+        }
+      };
+
+      try {
+        this.ws!.send(JSON.stringify({ type: 'chat-retire', code }));
+      } catch {
+        clearTimeout(timer);
+        this.pendingRetireResolver = null;
+        resolve(false);
+      }
+    });
   }
 
   public sendCallSignal(toFriendCode: string, payload: unknown): boolean {
@@ -293,6 +333,11 @@ export class LiveMessenger {
       document.removeEventListener('visibilitychange', this.wakeHandler);
       window.removeEventListener('online', this.wakeHandler);
       this.wakeHandler = null;
+    }
+
+    if (this.pendingRetireResolver) {
+      this.pendingRetireResolver(false);
+      this.pendingRetireResolver = null;
     }
 
     for (const resolvers of this.pendingLookups.values()) {
@@ -675,6 +720,14 @@ export class LiveMessenger {
             return;
           }
 
+          if (data.type === 'chat-retired') {
+            if (this.pendingRetireResolver) {
+              this.pendingRetireResolver(true);
+              this.pendingRetireResolver = null;
+            }
+            return;
+          }
+
           if (data.type === 'chat-peer-key') {
             const code = normalizeFriendCode(String(data.code ?? ''));
             const resolvers = this.pendingLookups.get(code);
@@ -683,6 +736,7 @@ export class LiveMessenger {
               const result: PeerPublicKeys = {
                 code,
                 online: Boolean(data.online),
+                retired: Boolean(data.retired),
                 encryptionPublicJwk: (data.encryptionPublicJwk as JsonWebKey | null) ?? null,
                 signingPublicJwk: (data.signingPublicJwk as JsonWebKey | null) ?? null,
               };

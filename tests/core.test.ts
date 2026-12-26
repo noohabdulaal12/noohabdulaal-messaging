@@ -789,6 +789,63 @@ describe('Messaging (messaging.noohabdulaal.com) Core Suite', () => {
       expect(attackerInbox.some((m) => m.type === 'chat-registered')).toBe(true);
       expect(attackerInbox.some((m) => m.type === 'chat-message')).toBe(false);
 
+      // 5. Permanently retiring a friend code purges it, blocks future messages, and blocks reuse
+      attackerWs.send(JSON.stringify({ type: 'chat-retire', code: ghostCode }));
+      await new Promise((r) => setTimeout(r, 50));
+      expect(attackerInbox.some((m) => m.type === 'chat-retired')).toBe(true);
+
+      // Lookup now reports retired: true with null keys
+      a.ws.send(JSON.stringify({ type: 'chat-lookup', code: ghostCode }));
+      await new Promise((r) => setTimeout(r, 40));
+      expect(
+        a.inbox.some(
+          (m) =>
+            m.type === 'chat-peer-key' &&
+            m.code === normGhost &&
+            m.retired === true &&
+            m.encryptionPublicJwk === null
+        )
+      ).toBe(true);
+
+      // Sending a message to a retired code is rejected with reason: 'retired'
+      a.ws.send(
+        JSON.stringify({
+          type: 'chat-send',
+          toCode: ghostCode,
+          packet: { messageId: 'msg_after_retire', content: 'hello?' },
+        })
+      );
+      await new Promise((r) => setTimeout(r, 40));
+      expect(
+        a.inbox.some(
+          (m) => m.type === 'chat-rejected' && m.reason === 'retired'
+        )
+      ).toBe(true);
+
+      // Attempting to re-register the retired code is rejected
+      const reuser = await generateAccountIdentity();
+      const reuserWs = new WebSocket(wsUrl);
+      const reuserInbox: Array<Record<string, unknown>> = [];
+      reuserWs.on('message', (d) => reuserInbox.push(JSON.parse(d.toString())));
+      await new Promise<void>((res) => reuserWs.once('open', () => res()));
+      reuserWs.send(
+        JSON.stringify({
+          type: 'chat-auth-request',
+          code: ghostCode,
+          signingPublicJwk: reuser.signingPublicJwk,
+          encryptionPublicJwk: reuser.encryptionPublicJwk,
+        })
+      );
+      await new Promise((r) => setTimeout(r, 40));
+      expect(
+        reuserInbox.some(
+          (m) =>
+            m.type === 'error' &&
+            String(m.message).toLowerCase().includes('retired')
+        )
+      ).toBe(true);
+
+      reuserWs.close();
       attackerWs.close();
       a.ws.close();
     } finally {

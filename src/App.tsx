@@ -14,6 +14,7 @@ import {
   initializeApp,
   lockCurrentAccount,
   pendingUnlockAccount,
+  relayStatus,
   setActiveTab,
   setShowOnboardingModal,
   showToast,
@@ -86,6 +87,15 @@ export function App() {
             >
               {(identity) => (
                 <div class="topbar-identity">
+                  <span
+                    class="relay-dot"
+                    classList={{
+                      connected: relayStatus() === 'connected',
+                      connecting: relayStatus() === 'connecting',
+                      offline: relayStatus() === 'offline',
+                    }}
+                    title={`Relay: ${relayStatus()}`}
+                  />
                   <strong>{identity().displayName}</strong>
                   <button
                     type="button"

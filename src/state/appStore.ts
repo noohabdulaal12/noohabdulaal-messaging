@@ -33,6 +33,7 @@ import {
   normalizeFriendCode,
   type IncomingFileOffer,
   type LiveChatPacket,
+  type RelayConnectionStatus,
   type SelfSyncEnvelope,
 } from '../transfer/liveMessaging';
 import {
@@ -105,6 +106,8 @@ export interface CreateAccountInput {
   seedSampleData?: boolean;
 }
 
+const [relayStatus, setRelayStatus] = createSignal<RelayConnectionStatus>('offline');
+
 // Module-scoped non-reactive active IndexedDB connection handle & live messenger
 let activeDbSession: ProfileDbSession | null = null;
 // Serializes incoming live/offline packets so group-invite ALWAYS commits before queued group-messages
@@ -124,6 +127,12 @@ const liveMessenger = new LiveMessenger(
   },
   (syncEnv) => {
     void handleIncomingSelfSync(syncEnv);
+  },
+  (status) => {
+    setRelayStatus(status);
+  },
+  (errMsg) => {
+    showToast('error', errMsg);
   }
 );
 
@@ -2643,6 +2652,7 @@ export {
   isVaultEncryptedAtRest,
   messages,
   pendingUnlockAccount,
+  relayStatus,
   selectedChatId,
   setActiveTab,
   setPendingUnlockAccount,

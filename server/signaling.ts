@@ -542,6 +542,9 @@ export function startSignalingServer(port: number = PORT) {
           offlineQueueByCode.set(targetCode, existing);
         }
 
+        // Confirm persistence to sender immediately
+        sendJson(ws, { type: 'chat-accepted', messageId, toCode: targetCode });
+
         let delivered = 0;
         const recipients = chatSocketsByCode.get(targetCode);
         if (recipients) {

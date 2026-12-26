@@ -246,17 +246,25 @@ type SocketMeta = {
   roomCode?: string;
   roomRole?: 'host' | 'guest';
   chatCode?: string;
-  pendingCode?: string;
-  pendingNonce?: string;
-  pendingSigningJwk?: JsonWebKey;
-  pendingEncryptionJwk?: JsonWebKey;
-  rateWindowStart?: number;
-  rateCount?: number;
+};
+
+type PendingAuth = {
+  code: string;
+  nonce: string;
+  signingJwk: JsonWebKey;
+  encryptionJwk: JsonWebKey;
+};
+
+type RateState = {
+  windowStart: number;
+  count: number;
 };
 
 export class RelayRoom implements DurableObject {
   private ctx: DurableObjectState;
   private schemaReady = false;
+  private pendingAuthBySocket = new WeakMap<WebSocket, PendingAuth>();
+  private rateBySocket = new WeakMap<WebSocket, RateState>();
 
   constructor(ctx: DurableObjectState) {
     this.ctx = ctx;
@@ -552,17 +560,16 @@ export class RelayRoom implements DurableObject {
 
   private checkRateLimit(ws: WebSocket): boolean {
     const now = Date.now();
-    const meta = this.getMeta(ws);
-    if (!meta.rateWindowStart || now - meta.rateWindowStart > RATE_LIMIT_WINDOW_MS) {
-      this.setMeta(ws, { ...meta, rateWindowStart: now, rateCount: 1 });
+    const state = this.rateBySocket.get(ws);
+    if (!state || now - state.windowStart > RATE_LIMIT_WINDOW_MS) {
+      this.rateBySocket.set(ws, { windowStart: now, count: 1 });
       return true;
     }
-    const next = (meta.rateCount ?? 0) + 1;
-    if (next > RATE_LIMIT_MAX_EVENTS) {
+    state.count++;
+    if (state.count > RATE_LIMIT_MAX_EVENTS) {
       safeSend(ws, { type: 'error', message: 'Rate limit exceeded. Slow down.' });
       return false;
     }
-    this.setMeta(ws, { ...meta, rateCount: next });
     return true;
   }
 
@@ -625,13 +632,11 @@ export class RelayRoom implements DurableObject {
       }
 
       const nonce = randomHex(32);
-      const meta = this.getMeta(ws);
-      this.setMeta(ws, {
-        ...meta,
-        pendingCode: code,
-        pendingNonce: nonce,
-        pendingSigningJwk: signingPublicJwk,
-        pendingEncryptionJwk: encryptionPublicJwk,
+      this.pendingAuthBySocket.set(ws, {
+        code,
+        nonce,
+        signingJwk: signingPublicJwk,
+        encryptionJwk: encryptionPublicJwk,
       });
 
       safeSend(ws, { type: 'chat-challenge', code, nonce });
@@ -639,43 +644,31 @@ export class RelayRoom implements DurableObject {
     }
 
     if (type === 'chat-auth-response') {
-      const meta = this.getMeta(ws);
+      const pending = this.pendingAuthBySocket.get(ws);
+      this.pendingAuthBySocket.delete(ws);
       const code = normalizeCode(String(msg.code ?? ''));
       const signature = String(msg.signature ?? '');
 
-      if (
-        !meta.pendingCode ||
-        !meta.pendingNonce ||
-        !meta.pendingSigningJwk ||
-        !meta.pendingEncryptionJwk ||
-        meta.pendingCode !== code
-      ) {
+      if (!pending || pending.code !== code) {
         safeSend(ws, { type: 'error', message: 'No pending authentication challenge.' });
         return;
       }
 
       const valid = await verifyChallengeSignature(
         code,
-        meta.pendingNonce,
+        pending.nonce,
         signature,
-        meta.pendingSigningJwk
+        pending.signingJwk
       );
 
       if (!valid) {
-        this.setMeta(ws, {
-          ...meta,
-          pendingCode: undefined,
-          pendingNonce: undefined,
-          pendingSigningJwk: undefined,
-          pendingEncryptionJwk: undefined,
-        });
         safeSend(ws, { type: 'error', message: 'Friend-code authentication failed.' });
         return;
       }
 
       let thumbprint: string;
       try {
-        thumbprint = await computePublicKeyThumbprint(meta.pendingSigningJwk);
+        thumbprint = await computePublicKeyThumbprint(pending.signingJwk);
       } catch {
         safeSend(ws, { type: 'error', message: 'Invalid signing public key.' });
         return;
@@ -683,13 +676,6 @@ export class RelayRoom implements DurableObject {
 
       const existingOwner = this.getCodeOwner(code);
       if (existingOwner && existingOwner.thumbprint !== thumbprint) {
-        this.setMeta(ws, {
-          ...meta,
-          pendingCode: undefined,
-          pendingNonce: undefined,
-          pendingSigningJwk: undefined,
-          pendingEncryptionJwk: undefined,
-        });
         safeSend(ws, {
           type: 'error',
           message: 'Friend code is already bound to a different cryptographic key.',
@@ -700,18 +686,12 @@ export class RelayRoom implements DurableObject {
       this.saveCodeOwner(
         code,
         thumbprint,
-        meta.pendingSigningJwk,
-        meta.pendingEncryptionJwk
+        pending.signingJwk,
+        pending.encryptionJwk
       );
 
-      this.setMeta(ws, {
-        ...meta,
-        chatCode: code,
-        pendingCode: undefined,
-        pendingNonce: undefined,
-        pendingSigningJwk: undefined,
-        pendingEncryptionJwk: undefined,
-      });
+      const meta = this.getMeta(ws);
+      this.setMeta(ws, { ...meta, chatCode: code });
 
       safeSend(ws, { type: 'chat-registered', code });
       this.flushOfflineMessages(ws, code);
@@ -766,8 +746,10 @@ export class RelayRoom implements DurableObject {
           : crypto.randomUUID();
 
       // Always store in offline_messages FIRST until recipient explicitly sends `chat-ack`.
-      // This prevents message loss when a peer has a stale/zombie half-open WebSocket (common on mobile).
       this.queueOfflineMessage(toCode, messageId, msg.packet);
+
+      // Immediately confirm receipt to sender so sender knows relay persisted it (prevents silent drops on dead sockets)
+      safeSend(ws, { type: 'chat-accepted', messageId, toCode });
 
       let pushedLive = false;
       for (const target of this.ctx.getWebSockets()) {

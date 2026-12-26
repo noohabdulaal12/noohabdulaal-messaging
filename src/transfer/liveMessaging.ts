@@ -1,8 +1,13 @@
 import type { EncryptedEnvelope } from '../crypto/cipher';
 import { signAuthChallenge } from '../crypto/keys';
-import type { ChatAttachment, GroupMember } from '../storage/types';
-import type { AccountIdentityProfile } from '../storage/types';
+import type {
+  AccountIdentityProfile,
+  ChatAttachment,
+  GroupMember,
+} from '../storage/types';
 import { getCandidateSignalingUrls } from './signalingClient';
+
+export type RelayConnectionStatus = 'connected' | 'connecting' | 'offline';
 
 export interface LiveChatPacket {
   type:
@@ -76,16 +81,23 @@ export interface PeerPublicKeys {
 }
 
 const BROADCAST_CHANNEL_NAME = 'messaging_live_chat_v1';
-const MAX_RECONNECT_DELAY_MS = 15_000;
+const MAX_RECONNECT_DELAY_MS = 12_000;
+const CONNECT_TIMEOUT_MS = 8_000;
+const HEARTBEAT_INTERVAL_MS = 25_000;
+const PONG_TIMEOUT_MS = 5_000;
+const SEND_CONFIRM_TIMEOUT_MS = 4_000;
 
 export function normalizeFriendCode(raw: string): string {
   return raw.replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
 }
 
 /**
- * Delivers signed & E2E encrypted live chat packets between:
- *  1. Open tabs on the same origin via BroadcastChannel (zero server needed), AND
- *  2. Separate browsers / devices via the WebSocket relay using ECDSA challenge-response auth.
+ * Reliable live & offline E2E messenger:
+ *  1. Same-origin tab-to-tab via BroadcastChannel.
+ *  2. Cross-device via WebSocket relay with ECDSA challenge-response auth.
+ *  3. Ping/pong heartbeat detects zombie/sleeping sockets automatically.
+ *  4. Outbound `unconfirmedOutbound` map tracks every packet until the relay
+ *     replies `chat-accepted`, automatically reconnecting and retrying on silent drops.
  */
 export class LiveMessenger {
   private bc: BroadcastChannel | null = null;
@@ -98,21 +110,43 @@ export class LiveMessenger {
   private onMessage: (packet: LiveChatPacket) => void | Promise<void>;
   private onFileOffer?: (offer: IncomingFileOffer) => void;
   private onSelfSync?: (env: SelfSyncEnvelope) => void;
+  private onStatusChange?: (status: RelayConnectionStatus) => void;
+  private onRelayError?: (message: string) => void;
+
   private disposed = false;
+  private isRegistered = false;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectAttempt = 0;
-  private isRegistered = false;
-  private pendingOutbound: Array<{ toCode: string; packet: LiveChatPacket }> = [];
+  private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  private pongTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
   private wakeHandler: (() => void) | null = null;
+
+  /** Tracks every outgoing packet until the relay confirms `chat-accepted` */
+  private unconfirmedOutbound = new Map<
+    string,
+    {
+      toCode: string;
+      packet: LiveChatPacket;
+      confirmTimer: ReturnType<typeof setTimeout> | null;
+    }
+  >();
 
   constructor(
     onMessage: (packet: LiveChatPacket) => void | Promise<void>,
     onFileOffer?: (offer: IncomingFileOffer) => void,
-    onSelfSync?: (env: SelfSyncEnvelope) => void
+    onSelfSync?: (env: SelfSyncEnvelope) => void,
+    onStatusChange?: (status: RelayConnectionStatus) => void,
+    onRelayError?: (message: string) => void
   ) {
     this.onMessage = onMessage;
     this.onFileOffer = onFileOffer;
     this.onSelfSync = onSelfSync;
+    this.onStatusChange = onStatusChange;
+    this.onRelayError = onRelayError;
+  }
+
+  private setStatus(status: RelayConnectionStatus) {
+    this.onStatusChange?.(status);
   }
 
   public sendSelfSync(
@@ -136,7 +170,7 @@ export class LiveMessenger {
       }
     }
 
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN && this.isRegistered) {
       try {
         this.ws.send(JSON.stringify({ type: 'chat-self-sync', payload: envelope }));
       } catch {
@@ -151,7 +185,7 @@ export class LiveMessenger {
     fileMeta: IncomingFileOffer['fileMeta']
   ): boolean {
     const normalized = normalizeFriendCode(toFriendCode);
-    if (!normalized || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
+    if (!normalized || !this.ws || this.ws.readyState !== WebSocket.OPEN || !this.isRegistered) {
       return false;
     }
     try {
@@ -175,12 +209,13 @@ export class LiveMessenger {
     this.reconnectAttempt = 0;
     this.activeIdentity = identity;
     this.activeFriendCode = normalizeFriendCode(identity.friendCode);
+    this.setStatus('connecting');
 
     if (typeof BroadcastChannel !== 'undefined') {
       try {
         this.bc = new BroadcastChannel(BROADCAST_CHANNEL_NAME);
         this.bc.onmessage = (ev) => {
-          this.handleIncoming(ev.data);
+          void this.handleIncoming(ev.data);
         };
       } catch {
         this.bc = null;
@@ -189,26 +224,15 @@ export class LiveMessenger {
 
     if (typeof WebSocket !== 'undefined') {
       void this.connectRelay(this.activeFriendCode);
+    } else {
+      this.setStatus('offline');
     }
 
     if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       this.wakeHandler = () => {
         if (this.disposed || !this.activeFriendCode) return;
         if (document.visibilityState === 'visible') {
-          if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-            if (this.reconnectTimer) {
-              clearTimeout(this.reconnectTimer);
-              this.reconnectTimer = null;
-            }
-            this.reconnectAttempt = 0;
-            void this.connectRelay(this.activeFriendCode);
-          } else {
-            try {
-              this.ws.send(JSON.stringify({ type: 'ping' }));
-            } catch {
-              this.scheduleReconnect(this.activeFriendCode);
-            }
-          }
+          this.checkConnectionHealth();
         }
       };
       document.addEventListener('visibilitychange', this.wakeHandler);
@@ -219,11 +243,17 @@ export class LiveMessenger {
   public stop() {
     this.disposed = true;
     this.isRegistered = false;
-    this.pendingOutbound = [];
+    this.stopHeartbeat();
+
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
+
+    for (const entry of this.unconfirmedOutbound.values()) {
+      if (entry.confirmTimer) clearTimeout(entry.confirmTimer);
+    }
+    this.unconfirmedOutbound.clear();
 
     if (this.wakeHandler && typeof window !== 'undefined' && typeof document !== 'undefined') {
       document.removeEventListener('visibilitychange', this.wakeHandler);
@@ -231,7 +261,6 @@ export class LiveMessenger {
       this.wakeHandler = null;
     }
 
-    // Resolve any pending key lookups cleanly
     for (const resolvers of this.pendingLookups.values()) {
       for (const fn of resolvers) fn(null);
     }
@@ -261,12 +290,85 @@ export class LiveMessenger {
       }
       this.ws = null;
     }
+    this.setStatus('offline');
   }
 
-  /**
-   * Looks up a recipient's published ECDH/ECDSA public keys from the relay so even
-   * the very first message can be E2E encrypted before any reply arrives.
-   */
+  private startHeartbeat(ws: WebSocket) {
+    this.stopHeartbeat();
+    this.heartbeatTimer = setInterval(() => {
+      if (this.disposed || this.ws !== ws) {
+        this.stopHeartbeat();
+        return;
+      }
+      this.sendPingWithTimeout(ws);
+    }, HEARTBEAT_INTERVAL_MS);
+  }
+
+  private stopHeartbeat() {
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+    if (this.pongTimeoutTimer) {
+      clearTimeout(this.pongTimeoutTimer);
+      this.pongTimeoutTimer = null;
+    }
+  }
+
+  private sendPingWithTimeout(ws: WebSocket) {
+    if (ws.readyState !== WebSocket.OPEN) {
+      this.forceReconnect();
+      return;
+    }
+    if (this.pongTimeoutTimer) clearTimeout(this.pongTimeoutTimer);
+    this.pongTimeoutTimer = setTimeout(() => {
+      // No pong arrived within 5s -> zombie TCP socket; force clean reconnect
+      if (this.ws === ws) {
+        this.forceReconnect();
+      }
+    }, PONG_TIMEOUT_MS);
+
+    try {
+      ws.send(JSON.stringify({ type: 'ping' }));
+    } catch {
+      this.forceReconnect();
+    }
+  }
+
+  private checkConnectionHealth() {
+    if (this.disposed || !this.activeFriendCode) return;
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.isRegistered) {
+      this.forceReconnect();
+      return;
+    }
+    this.sendPingWithTimeout(this.ws);
+  }
+
+  private forceReconnect() {
+    if (this.disposed || !this.activeFriendCode) return;
+    const code = this.activeFriendCode;
+    this.stopHeartbeat();
+    this.isRegistered = false;
+    this.setStatus('connecting');
+
+    if (this.ws) {
+      const stale = this.ws;
+      this.ws = null;
+      try {
+        stale.close();
+      } catch {
+        // ignore
+      }
+    }
+
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this.reconnectAttempt = 0;
+    void this.connectRelay(code);
+  }
+
   public lookupPeerKeys(friendCode: string, timeoutMs = 1500): Promise<PeerPublicKeys | null> {
     const normalized = normalizeFriendCode(friendCode);
     if (!normalized || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
@@ -323,50 +425,72 @@ export class LiveMessenger {
       }
     }
 
+    const key = `${outgoing.messageId}:${normalizedTarget}`;
+    const existing = this.unconfirmedOutbound.get(key);
+    if (existing?.confirmTimer) clearTimeout(existing.confirmTimer);
+
+    if (this.unconfirmedOutbound.size < 200) {
+      this.unconfirmedOutbound.set(key, {
+        toCode: normalizedTarget,
+        packet: outgoing,
+        confirmTimer: null,
+      });
+    }
+
     if (this.ws && this.ws.readyState === WebSocket.OPEN && this.isRegistered) {
-      try {
-        this.ws.send(
-          JSON.stringify({
-            type: 'chat-send',
-            toCode: normalizedTarget,
-            packet: outgoing,
-          })
-        );
-      } catch {
-        this.pendingOutbound.push({ toCode: normalizedTarget, packet: outgoing });
-      }
-    } else {
-      // Buffer outgoing packet so it sends automatically once WS connects & authenticates
-      if (this.pendingOutbound.length < 200) {
-        this.pendingOutbound.push({ toCode: normalizedTarget, packet: outgoing });
-      }
-      if (!this.disposed && this.activeFriendCode) {
-        this.scheduleReconnect(this.activeFriendCode);
-      }
+      this.transmitOutboundEntry(key);
+    } else if (!this.disposed && this.activeFriendCode) {
+      this.scheduleReconnect(this.activeFriendCode);
     }
   }
 
-  private flushPendingOutbound() {
-    if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.isRegistered) return;
-    const queue = this.pendingOutbound.splice(0);
-    for (const item of queue) {
-      try {
-        this.ws.send(
-          JSON.stringify({
-            type: 'chat-send',
-            toCode: item.toCode,
-            packet: item.packet,
-          })
-        );
-      } catch {
-        this.pendingOutbound.push(item);
+  private transmitOutboundEntry(key: string) {
+    const entry = this.unconfirmedOutbound.get(key);
+    if (!entry || !this.ws || this.ws.readyState !== WebSocket.OPEN || !this.isRegistered) {
+      return;
+    }
+
+    if (entry.confirmTimer) clearTimeout(entry.confirmTimer);
+    entry.confirmTimer = setTimeout(() => {
+      // Relay did not confirm `chat-accepted` within 4s -> dead socket, force reconnect & retry!
+      if (this.unconfirmedOutbound.has(key)) {
+        this.forceReconnect();
       }
+    }, SEND_CONFIRM_TIMEOUT_MS);
+
+    try {
+      this.ws.send(
+        JSON.stringify({
+          type: 'chat-send',
+          toCode: entry.toCode,
+          packet: entry.packet,
+        })
+      );
+    } catch {
+      this.forceReconnect();
+    }
+  }
+
+  private flushUnconfirmedOutbound() {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.isRegistered) return;
+    for (const key of this.unconfirmedOutbound.keys()) {
+      this.transmitOutboundEntry(key);
+    }
+  }
+
+  private confirmOutbound(messageId: string, toCode: string) {
+    const key = `${messageId}:${normalizeFriendCode(toCode)}`;
+    const entry = this.unconfirmedOutbound.get(key);
+    if (entry) {
+      if (entry.confirmTimer) clearTimeout(entry.confirmTimer);
+      this.unconfirmedOutbound.delete(key);
     }
   }
 
   private scheduleReconnect(friendCode: string) {
     if (this.disposed || this.activeFriendCode !== friendCode) return;
     if (this.reconnectTimer) return;
+    this.setStatus('connecting');
 
     const delay = Math.min(
       MAX_RECONNECT_DELAY_MS,
@@ -383,6 +507,7 @@ export class LiveMessenger {
   }
 
   private async connectRelay(friendCode: string) {
+    this.setStatus('connecting');
     const candidates = getCandidateSignalingUrls();
     for (const url of candidates) {
       if (this.disposed || this.activeFriendCode !== friendCode) return;
@@ -392,6 +517,7 @@ export class LiveMessenger {
         return;
       }
     }
+    this.setStatus('offline');
     this.scheduleReconnect(friendCode);
   }
 
@@ -416,7 +542,7 @@ export class LiveMessenger {
           }
           resolve(false);
         }
-      }, 3000);
+      }, CONNECT_TIMEOUT_MS);
 
       ws.onopen = () => {
         const identity = this.activeIdentity;
@@ -434,7 +560,7 @@ export class LiveMessenger {
           settled = true;
           clearTimeout(timer);
           this.ws = ws;
-          // Initiate ECDSA challenge-response authentication to prove friend-code ownership
+          this.isRegistered = false;
           ws.send(
             JSON.stringify({
               type: 'chat-auth-request',
@@ -450,6 +576,19 @@ export class LiveMessenger {
       ws.onmessage = (ev) => {
         try {
           const data = JSON.parse(String(ev.data)) as Record<string, unknown>;
+
+          if (data.type === 'pong') {
+            if (this.pongTimeoutTimer) {
+              clearTimeout(this.pongTimeoutTimer);
+              this.pongTimeoutTimer = null;
+            }
+            return;
+          }
+
+          if (data.type === 'error') {
+            this.onRelayError?.(String(data.message ?? 'Relay error'));
+            return;
+          }
 
           if (data.type === 'chat-challenge') {
             const identity = this.activeIdentity;
@@ -470,6 +609,23 @@ export class LiveMessenger {
                 }
               );
             }
+            return;
+          }
+
+          if (data.type === 'chat-registered') {
+            this.isRegistered = true;
+            this.setStatus('connected');
+            this.startHeartbeat(ws);
+            this.flushUnconfirmedOutbound();
+            this.sendSelfSync('sync-request');
+            return;
+          }
+
+          if (data.type === 'chat-accepted' || data.type === 'chat-queued') {
+            this.confirmOutbound(
+              String(data.messageId ?? ''),
+              String(data.toCode ?? '')
+            );
             return;
           }
 
@@ -495,15 +651,6 @@ export class LiveMessenger {
               roomCode: String(data.roomCode),
               fileMeta: data.fileMeta as IncomingFileOffer['fileMeta'],
             });
-            return;
-          }
-
-          if (data.type === 'chat-registered') {
-            this.isRegistered = true;
-            // Flush any messages composed while connecting or reconnecting
-            this.flushPendingOutbound();
-            // Immediately request sync snapshot from any other open device running this same account
-            this.sendSelfSync('sync-request');
             return;
           }
 
@@ -547,6 +694,8 @@ export class LiveMessenger {
         if (this.ws === ws) {
           this.ws = null;
           this.isRegistered = false;
+          this.stopHeartbeat();
+          this.setStatus('offline');
           this.scheduleReconnect(friendCode);
         }
       };

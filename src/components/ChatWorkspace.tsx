@@ -9,6 +9,8 @@ import {
   createNewChatThread,
   deleteChatThreadAction,
   deleteMessageAction,
+  generateGroupInviteCode,
+  joinGroupByInviteCodeAction,
   leaveGroupAction,
   messages,
   removeGroupMemberAction,
@@ -80,7 +82,7 @@ export function ChatWorkspace() {
   const [draft, setDraft] = createSignal('');
   const [sendingFile, setSendingFile] = createSignal(false);
   const [showNewChatForm, setShowNewChatForm] = createSignal(false);
-  const [newChatMode, setNewChatMode] = createSignal<'direct' | 'group'>('direct');
+  const [newChatMode, setNewChatMode] = createSignal<'direct' | 'group' | 'join'>('direct');
   const [newPeerName, setNewPeerName] = createSignal('');
   const [newPeerCode, setNewPeerCode] = createSignal('');
 
@@ -213,7 +215,9 @@ export function ChatWorkspace() {
   const handleCreateChat = async (e: SubmitEvent) => {
     e.preventDefault();
     try {
-      if (newChatMode() === 'group') {
+      if (newChatMode() === 'join') {
+        await joinGroupByInviteCodeAction(newPeerCode());
+      } else if (newChatMode() === 'group') {
         await createGroupChatAction(newPeerName(), newPeerCode());
       } else {
         await createNewChatThread(newPeerName(), newPeerCode());
@@ -222,6 +226,16 @@ export function ChatWorkspace() {
       setNewPeerCode('');
       setShowNewChatForm(false);
       setMobileShowMessages(true);
+    } catch (err) {
+      showToast('error', err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleCopyGroupInvite = async (groupId: string) => {
+    try {
+      const code = await generateGroupInviteCode(groupId);
+      await navigator.clipboard.writeText(code);
+      showToast('success', 'Copied group invite code');
     } catch (err) {
       showToast('error', err instanceof Error ? err.message : String(err));
     }
@@ -313,7 +327,7 @@ export function ChatWorkspace() {
 
         <Show when={showNewChatForm()}>
           <form class="inline-new-chat" onSubmit={(e) => void handleCreateChat(e)}>
-            <div class="segmented-group full-seg">
+            <div class="segmented-group full-seg-3">
               <button
                 type="button"
                 class="seg-btn"
@@ -330,27 +344,43 @@ export function ChatWorkspace() {
               >
                 Group
               </button>
+              <button
+                type="button"
+                class="seg-btn"
+                classList={{ active: newChatMode() === 'join' }}
+                onClick={() => setNewChatMode('join')}
+              >
+                Join
+              </button>
             </div>
-            <input
-              type="text"
-              placeholder={newChatMode() === 'group' ? 'Group name' : 'Name'}
-              value={newPeerName()}
-              onInput={(e) => setNewPeerName(e.currentTarget.value)}
-              required
-            />
+            <Show when={newChatMode() !== 'join'}>
+              <input
+                type="text"
+                placeholder={newChatMode() === 'group' ? 'Group name' : 'Name'}
+                value={newPeerName()}
+                onInput={(e) => setNewPeerName(e.currentTarget.value)}
+                required
+              />
+            </Show>
             <input
               type="text"
               placeholder={
-                newChatMode() === 'group'
-                  ? 'Member codes (comma-separated)'
-                  : 'Friend code (e.g. K7M4-P9X2-B6TQ)'
+                newChatMode() === 'join'
+                  ? 'Paste GRP1:... invite code'
+                  : newChatMode() === 'group'
+                    ? 'Member codes (comma-separated)'
+                    : 'Friend code (e.g. K7M4-P9X2-B6TQ)'
               }
               value={newPeerCode()}
               onInput={(e) => setNewPeerCode(e.currentTarget.value)}
-              required={newChatMode() === 'group'}
+              required={newChatMode() !== 'direct'}
             />
             <button type="submit" class="btn btn-primary btn-sm">
-              {newChatMode() === 'group' ? 'Create group' : 'Start chat'}
+              {newChatMode() === 'join'
+                ? 'Join group'
+                : newChatMode() === 'group'
+                  ? 'Create group'
+                  : 'Start chat'}
             </button>
           </form>
         </Show>
@@ -546,6 +576,15 @@ export function ChatWorkspace() {
                         disabled={groupBusy() || !addMemberCode().trim()}
                       >
                         Add
+                      </button>
+                      <button
+                        type="button"
+                        class="btn btn-secondary btn-xs"
+                        disabled={groupBusy()}
+                        onClick={() => void handleCopyGroupInvite(chat().id)}
+                        title="Copy shareable GRP1 group invite code"
+                      >
+                        Copy code
                       </button>
                       <button
                         type="button"

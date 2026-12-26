@@ -8,12 +8,17 @@ import {
   unwrapVaultKeyWithPin,
   wrapVaultKeyWithPin,
 } from '../crypto/cipher';
+import { compressGzip, decompressGzip } from '../crypto/compression';
 import {
   base64ToBytes,
+  base64UrlToBytes,
   bytesToBase64,
+  bytesToBase64Url,
   bytesToHex,
+  bytesToUtf8,
   randomBytes,
   toArrayBuffer,
+  utf8ToBytes,
 } from '../crypto/encoding';
 import { decryptFileBytes, encryptFileBytes } from '../crypto/fileCrypto';
 import {
@@ -692,6 +697,135 @@ async function sendGroupUpdateToMembers(
       signature: sig,
     });
   }
+}
+
+const GROUP_CODE_PREFIX = 'GRP1:';
+
+export async function generateGroupInviteCode(groupId: string): Promise<string> {
+  const groupChat = chats().find((c) => c.id === groupId || c.groupId === groupId);
+  if (!groupChat || !groupChat.isGroup || !groupChat.groupKeyBase64) {
+    throw new Error('Group key is missing.');
+  }
+  const payload = {
+    groupId: groupChat.groupId ?? groupChat.id,
+    groupName: groupChat.peerName,
+    groupKeyBase64: groupChat.groupKeyBase64,
+    groupMembers: groupChat.groupMembers ?? [],
+    groupAdmins: groupChat.groupAdmins ?? [],
+  };
+  const compressed = await compressGzip(utf8ToBytes(JSON.stringify(payload)));
+  return `${GROUP_CODE_PREFIX}${bytesToBase64Url(compressed)}`;
+}
+
+export async function joinGroupByInviteCodeAction(rawCode: string) {
+  const session = activeDbSession;
+  const identity = activeIdentity();
+  if (!session || !identity) throw new Error('No unlocked account mounted.');
+
+  const trimmed = rawCode.trim();
+  if (!trimmed.startsWith(GROUP_CODE_PREFIX)) {
+    throw new Error('Invalid group invite code (expected GRP1:...).');
+  }
+
+  let parsed: {
+    groupId?: string;
+    groupName?: string;
+    groupKeyBase64?: string;
+    groupMembers?: GroupMember[];
+    groupAdmins?: string[];
+  };
+  try {
+    const compressed = base64UrlToBytes(trimmed.slice(GROUP_CODE_PREFIX.length));
+    const plain = await decompressGzip(compressed);
+    parsed = JSON.parse(bytesToUtf8(plain));
+  } catch {
+    throw new Error('Could not decode group invite code.');
+  }
+
+  if (!parsed.groupId || !parsed.groupName || !parsed.groupKeyBase64) {
+    throw new Error('Group invite code is incomplete.');
+  }
+
+  const ownNorm = normalizeFriendCode(identity.friendCode);
+  const existingMembers = Array.isArray(parsed.groupMembers) ? parsed.groupMembers : [];
+  const hasSelf = existingMembers.some(
+    (m) => normalizeFriendCode(m.friendCode) === ownNorm
+  );
+  const members: GroupMember[] = hasSelf
+    ? existingMembers
+    : [
+        ...existingMembers,
+        {
+          friendCode: identity.friendCode,
+          name: identity.displayName,
+          handle: identity.handle,
+          avatarColor: identity.avatarColor,
+          isAdmin: false,
+        },
+      ];
+  const admins = Array.isArray(parsed.groupAdmins) ? parsed.groupAdmins : [];
+  const now = Date.now();
+
+  const existingChats = await session.listChats();
+  const existing = existingChats.find(
+    (c) => c.id === parsed.groupId || c.groupId === parsed.groupId
+  );
+
+  const palette = ['#6366f1', '#10b981', '#3b82f6', '#f59e0b', '#ec4899', '#14b8a6'];
+  const groupThread: ChatThread = existing
+    ? {
+        ...existing,
+        peerName: parsed.groupName,
+        groupKeyBase64: parsed.groupKeyBase64,
+        groupMembers: members,
+        groupAdmins: admins,
+        peerHandle: `${members.length} members`,
+        updatedAt: now,
+      }
+    : {
+        id: parsed.groupId,
+        isGroup: true,
+        groupId: parsed.groupId,
+        groupKeyBase64: parsed.groupKeyBase64,
+        groupMembers: members,
+        groupAdmins: admins,
+        peerName: parsed.groupName,
+        peerHandle: `${members.length} members`,
+        peerFriendCode: parsed.groupId,
+        avatarColor: palette[Math.floor(Math.random() * palette.length)],
+        lastMessagePreview: `Joined group (${members.length} members)`,
+        createdAt: now,
+        updatedAt: now,
+      };
+
+  await session.saveChat(groupThread);
+  const updatedChats = await session.listChats();
+  const loadedMsgs = await session.listMessagesForChat(
+    groupThread.id,
+    identity.signingPublicJwk
+  );
+
+  batch(() => {
+    setChats(updatedChats);
+    setSelectedChatId(groupThread.id);
+    setMessages(loadedMsgs);
+  });
+
+  // Notify existing members that we joined so their member lists update too
+  if (!hasSelf && existingMembers.length > 0) {
+    await sendGroupUpdateToMembers(
+      identity,
+      groupThread,
+      existingMembers,
+      parsed.groupKeyBase64,
+      members,
+      admins,
+      now
+    );
+  }
+
+  await refreshStorageEstimate();
+  showToast('success', `Joined group "${parsed.groupName}"`);
 }
 
 export async function resyncGroupAction(groupId: string) {

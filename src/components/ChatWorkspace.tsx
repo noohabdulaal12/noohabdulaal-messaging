@@ -1175,22 +1175,12 @@ export function ChatWorkspace() {
                             <button
                               type="button"
                               class="msg-del-btn"
-                              title={
-                                msg.sender === 'self'
-                                  ? 'Delete for everyone'
-                                  : 'Delete for me'
-                              }
-                              aria-label={
-                                msg.sender === 'self'
-                                  ? 'Delete for everyone'
-                                  : 'Delete for me'
-                              }
+                              title="Delete for me"
+                              aria-label="Delete for me"
                               onClick={() => {
-                                const promptText =
-                                  msg.sender === 'self'
-                                    ? 'Delete this message for everyone?'
-                                    : 'Delete this message for you?';
-                                if (window.confirm(promptText)) {
+                                if (
+                                  window.confirm('Delete this message from your device?')
+                                ) {
                                   void deleteMessageAction(msg.id);
                                 }
                               }}

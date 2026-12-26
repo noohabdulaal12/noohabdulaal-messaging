@@ -1,4 +1,5 @@
 import { createEffect, createSignal, For, Show } from 'solid-js';
+import { generateRandomFriendCode } from '../crypto/keys';
 import { getProfileDbName } from '../storage/profileDb';
 import { REGISTRY_DB_NAME } from '../storage/registryDb';
 import { resizeImageToAvatarDataUrl } from '../utils/avatar';
@@ -9,6 +10,7 @@ import {
   activeRegistryEntry,
   auditLog,
   bindPasskeyToActiveAccountAction,
+  changeFriendCodeAction,
   deleteAccountPermanentlyAction,
   lockCurrentAccount,
   removePasskeyFromActiveAccountAction,
@@ -40,6 +42,11 @@ export function SecurityIsolationPanel() {
   const [editBio, setEditBio] = createSignal('');
   const [profileBusy, setProfileBusy] = createSignal(false);
   let avatarInputRef: HTMLInputElement | undefined;
+
+  // Friend code change fields
+  const [newFriendCode, setNewFriendCode] = createSignal('');
+  const [shareCodeWithContacts, setShareCodeWithContacts] = createSignal(true);
+  const [codeBusy, setCodeBusy] = createSignal(false);
 
   createEffect(() => {
     const id = activeIdentity();
@@ -79,6 +86,30 @@ export function SecurityIsolationPanel() {
       showToast('error', err instanceof Error ? err.message : String(err));
     } finally {
       setProfileBusy(false);
+    }
+  };
+
+  const handleChangeFriendCode = async (e: SubmitEvent) => {
+    e.preventDefault();
+    const candidate = newFriendCode().trim().toUpperCase();
+    if (!candidate) return;
+    if (
+      !window.confirm(
+        shareCodeWithContacts()
+          ? `Change your friend code to #${candidate} and notify your contacts and chats?`
+          : `Change your friend code to #${candidate}?`
+      )
+    ) {
+      return;
+    }
+    setCodeBusy(true);
+    try {
+      await changeFriendCodeAction(candidate, shareCodeWithContacts());
+      setNewFriendCode('');
+    } catch (err) {
+      showToast('error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setCodeBusy(false);
     }
   };
 
@@ -253,13 +284,69 @@ export function SecurityIsolationPanel() {
                   </div>
                   <div class="kv-row">
                     <span class="muted">Friend code</span>
-                    <span class="mono">#{identity().friendCode}</span>
+                    <div class="row-actions">
+                      <span class="mono">#{identity().friendCode}</span>
+                      <button
+                        type="button"
+                        class="btn btn-ghost btn-xs"
+                        onClick={() => {
+                          void navigator.clipboard
+                            .writeText(identity().friendCode)
+                            .then(() =>
+                              showToast('success', `Copied #${identity().friendCode}`)
+                            )
+                            .catch(() =>
+                              showToast('info', `Friend code: #${identity().friendCode}`)
+                            );
+                        }}
+                      >
+                        Copy
+                      </button>
+                    </div>
                   </div>
                   <div class="kv-row">
                     <span class="muted">Key fingerprint</span>
                     <span class="mono muted-xs">{identity().publicKeyFingerprint}</span>
                   </div>
                 </div>
+
+                <form
+                  class="form-stack"
+                  style={{ 'margin-top': '10px' }}
+                  onSubmit={(e) => void handleChangeFriendCode(e)}
+                >
+                  <div class="inline-form">
+                    <input
+                      type="text"
+                      placeholder="New friend code (e.g. K7M4-P9X2-B6TQ)"
+                      value={newFriendCode()}
+                      onInput={(e) => setNewFriendCode(e.currentTarget.value)}
+                    />
+                    <button
+                      type="button"
+                      class="btn btn-secondary btn-sm"
+                      disabled={codeBusy()}
+                      onClick={() => setNewFriendCode(generateRandomFriendCode())}
+                    >
+                      Generate
+                    </button>
+                    <button
+                      type="submit"
+                      class="btn btn-primary btn-sm"
+                      disabled={codeBusy() || !newFriendCode().trim()}
+                    >
+                      {codeBusy() ? 'Updating...' : 'Change'}
+                    </button>
+                  </div>
+                  <label class="check-line">
+                    <input
+                      type="checkbox"
+                      checked={shareCodeWithContacts()}
+                      onChange={(e) => setShareCodeWithContacts(e.currentTarget.checked)}
+                    />
+                    <span>Share new code with my contacts &amp; chats automatically</span>
+                  </label>
+                </form>
               </section>
 
               <section class="settings-group">

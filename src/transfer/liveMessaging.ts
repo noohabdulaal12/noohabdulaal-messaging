@@ -16,7 +16,8 @@ export interface LiveChatPacket {
     | 'group-message'
     | 'group-update'
     | 'message-delete'
-    | 'profile-update';
+    | 'profile-update'
+    | 'code-change';
   messageId: string;
   toFriendCode: string;
   fromFriendCode: string;
@@ -42,6 +43,9 @@ export interface LiveChatPacket {
   groupAdmins?: string[];
   /** Target message ID when type === 'message-delete'. */
   targetMessageId?: string;
+  /** Friend code migration fields when type === 'code-change'. */
+  oldFriendCode?: string;
+  newFriendCode?: string;
   timestamp: number;
   signature: string;
 }

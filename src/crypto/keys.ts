@@ -31,6 +31,13 @@ function deriveFriendCodeFromHash(spkiHash: Uint8Array): string {
   }
   return `${chars.slice(0, 4).join('')}-${chars.slice(4, 8).join('')}-${chars.slice(8, 12).join('')}`;
 }
+
+/**
+ * Generates a fresh random 12-character unambiguous friend code (e.g. "K7M4-P9X2-B6TQ").
+ */
+export function generateRandomFriendCode(): string {
+  return deriveFriendCodeFromHash(randomBytes(12));
+}
 /**
  * Generates local ECDSA (P-256) signing and ECDH (P-256) key-agreement keypairs
  * using exclusively the native Web Crypto API. Zero phone number or email required.

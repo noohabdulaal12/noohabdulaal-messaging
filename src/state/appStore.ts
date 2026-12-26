@@ -1396,7 +1396,8 @@ export async function deleteMessageAction(messageId: string) {
     setChats(updatedChats);
   });
 
-  // Mirror deletion tombstone to any other open device running this same account
+  // Mirror deletion tombstone to any other open device running this same account.
+  // Message deletion is strictly local ("delete for me") and never deletes messages on other users' devices.
   void deriveSelfSyncKey(identity).then(async (selfKey) => {
     const payload = await encryptJsonWithVaultKey(
       { deletedMessageIds: [messageId] },
@@ -1404,52 +1405,6 @@ export async function deleteMessageAction(messageId: string) {
     );
     liveMessenger.sendSelfSync('sync-delete', payload);
   });
-
-  // Propagate remote deletion ("delete for everyone") ONLY if we are the sender and it was already sent.
-  // For other people's messages, this deletes locally only ("delete for me").
-  if (target.sender === 'self' && target.deliveryStatus !== 'pending') {
-    const now = Date.now();
-    const delSig = await signMessageContent(
-      `delete:${messageId}`,
-      now,
-      identity.signingPrivateJwk
-    );
-
-    if (chat.isGroup && chat.groupId && chat.groupMembers) {
-      const ownNorm = normalizeFriendCode(identity.friendCode);
-      for (const member of chat.groupMembers) {
-        if (normalizeFriendCode(member.friendCode) === ownNorm) continue;
-        liveMessenger.send({
-          type: 'message-delete',
-          messageId: `del_${bytesToHex(randomBytes(6))}`,
-          targetMessageId: messageId,
-          groupId: chat.groupId,
-          toFriendCode: member.friendCode,
-          fromFriendCode: identity.friendCode,
-          fromName: identity.displayName,
-          fromHandle: identity.handle,
-          fromAvatarColor: identity.avatarColor,
-          fromSigningPublicJwk: identity.signingPublicJwk,
-          timestamp: now,
-          signature: delSig,
-        });
-      }
-    } else {
-      liveMessenger.send({
-        type: 'message-delete',
-        messageId: `del_${bytesToHex(randomBytes(6))}`,
-        targetMessageId: messageId,
-        toFriendCode: chat.peerFriendCode,
-        fromFriendCode: identity.friendCode,
-        fromName: identity.displayName,
-        fromHandle: identity.handle,
-        fromAvatarColor: identity.avatarColor,
-        fromSigningPublicJwk: identity.signingPublicJwk,
-        timestamp: now,
-        signature: delSig,
-      });
-    }
-  }
 }
 
 export async function openOrCreateDirectChatAction(peer: {
@@ -2144,32 +2099,101 @@ async function handleIncomingLiveMessage(packet: LiveChatPacket) {
     return;
   }
 
-  // --- Handle Sender-Only Remote Message Deletion ---
-  if (packet.type === 'message-delete' && packet.targetMessageId) {
+  // Remote message deletion is disabled — users can only delete messages on their own device.
+  if (packet.type === 'message-delete') {
+    return;
+  }
+
+  // --- Handle Peer Friend Code Change ---
+  if (packet.type === 'code-change' && packet.oldFriendCode && packet.newFriendCode) {
+    const oldNorm = normalizeFriendCode(packet.oldFriendCode);
+    const newCode = packet.newFriendCode.trim().toUpperCase();
+    const newNorm = normalizeFriendCode(newCode);
+    if (!oldNorm || !newNorm || oldNorm === newNorm) return;
+
     const validSig = await verifyMessageSignature(
-      `delete:${packet.targetMessageId}`,
+      `code-change:${oldNorm}:${newNorm}`,
       packet.timestamp,
       packet.signature,
       packet.fromSigningPublicJwk
     );
     if (!validSig) return;
 
-    const allMsgs = await session.listAllMessages();
-    const targetMsg = allMsgs.find((m) => m.id === packet.targetMessageId);
-    if (!targetMsg) return;
+    // Only apply if we actually have a chat, contact, or group member matching oldNorm
+    const allChats = await session.listChats();
+    let anyChatUpdated = false;
+    let peerMuted = isContactMuted(oldNorm);
 
-    // Only allow deleting if the packet's authenticated sender matches the message's sender
-    const fromNorm = normalizeFriendCode(packet.fromFriendCode);
-    const matchesSender =
-      targetMsg.sender === 'peer' &&
-      (!targetMsg.senderFriendCode ||
-        normalizeFriendCode(targetMsg.senderFriendCode) === fromNorm);
-    if (!matchesSender) return;
+    for (const c of allChats) {
+      if (!c.isGroup && normalizeFriendCode(c.peerFriendCode) === oldNorm) {
+        if (c.muted) peerMuted = true;
+        await session.saveChat({
+          ...c,
+          peerFriendCode: newCode,
+          peerName: packet.fromName || c.peerName,
+          peerHandle: packet.fromHandle || c.peerHandle,
+          peerEncryptionPublicJwk:
+            packet.fromEncryptionPublicJwk ?? c.peerEncryptionPublicJwk,
+        });
+        anyChatUpdated = true;
+      } else if (c.isGroup && c.groupMembers) {
+        const hasMember = c.groupMembers.some(
+          (m) => normalizeFriendCode(m.friendCode) === oldNorm
+        );
+        if (hasMember) {
+          const updatedMembers = c.groupMembers.map((m) =>
+            normalizeFriendCode(m.friendCode) === oldNorm
+              ? {
+                  ...m,
+                  friendCode: newCode,
+                  name: packet.fromName || m.name,
+                  handle: packet.fromHandle || m.handle,
+                }
+              : m
+          );
+          const updatedAdmins = (c.groupAdmins ?? []).map((a) =>
+            normalizeFriendCode(a) === oldNorm ? newNorm : a
+          );
+          await session.saveChat({
+            ...c,
+            groupMembers: updatedMembers,
+            groupAdmins: updatedAdmins,
+          });
+          anyChatUpdated = true;
+        }
+      }
+    }
 
-    await session.deleteMessage(targetMsg.id);
-    recordTombstones(identity.accountId, [targetMsg.id]);
-    if (selectedChatId() === targetMsg.chatId) {
-      setMessages((prev) => prev.filter((m) => m.id !== targetMsg.id));
+    const existingContacts = identity.contacts ?? [];
+    let contactUpdated = false;
+    if (existingContacts.some((c) => normalizeFriendCode(c.friendCode) === oldNorm)) {
+      const updatedIdentity: AccountIdentityProfile = {
+        ...identity,
+        contacts: existingContacts.map((c) =>
+          normalizeFriendCode(c.friendCode) === oldNorm
+            ? {
+                ...c,
+                friendCode: newCode,
+                displayName: packet.fromName || c.displayName,
+                handle: packet.fromHandle || c.handle,
+              }
+            : c
+        ),
+      };
+      await session.saveIdentity(updatedIdentity);
+      setActiveIdentity(updatedIdentity);
+      contactUpdated = true;
+    }
+
+    if (anyChatUpdated) {
+      setChats(await session.listChats());
+    }
+
+    if ((anyChatUpdated || contactUpdated) && !peerMuted) {
+      showToast(
+        'info',
+        `${packet.fromName || packet.oldFriendCode} changed their friend code to #${newCode}`
+      );
     }
     return;
   }
@@ -3133,6 +3157,157 @@ export async function updateActiveProfileAction(updates: {
 
   await refreshStorageEstimate();
   showToast('success', 'Profile updated');
+}
+
+export async function changeFriendCodeAction(
+  newRawCode: string,
+  shareWithContacts = true
+) {
+  const session = activeDbSession;
+  const identity = activeIdentity();
+  const entry = activeRegistryEntry();
+  if (!session || !identity || !entry) {
+    throw new Error('No active unlocked account.');
+  }
+
+  const cleanCode = newRawCode.trim().toUpperCase().replace(/[^A-Z0-9-]/g, '');
+  const newNorm = normalizeFriendCode(cleanCode);
+  const oldCode = identity.friendCode;
+  const oldNorm = normalizeFriendCode(oldCode);
+
+  if (newNorm.length < 4 || newNorm.length > 20) {
+    throw new Error('Friend code must be 4–20 letters or numbers.');
+  }
+  if (newNorm === oldNorm) {
+    throw new Error('Enter a different friend code.');
+  }
+
+  // Ensure no other local account on this device uses the same code
+  const localConflict = accounts().some(
+    (a) =>
+      a.accountId !== identity.accountId &&
+      normalizeFriendCode(a.friendCode) === newNorm
+  );
+  if (localConflict) {
+    throw new Error('Another account on this device already uses that friend code.');
+  }
+
+  // Check if the code is already claimed by another keypair on the relay
+  const existingOnRelay = await liveMessenger.lookupPeerKeys(cleanCode);
+  if (
+    existingOnRelay?.signingPublicJwk &&
+    (existingOnRelay.signingPublicJwk.x !== identity.signingPublicJwk.x ||
+      existingOnRelay.signingPublicJwk.y !== identity.signingPublicJwk.y)
+  ) {
+    throw new Error('That friend code is already taken by another user.');
+  }
+
+  const updatedIdentity: AccountIdentityProfile = {
+    ...identity,
+    friendCode: cleanCode,
+  };
+  await session.saveIdentity(updatedIdentity);
+
+  const updatedEntry: AccountRegistryEntry = {
+    ...entry,
+    friendCode: cleanCode,
+  };
+  await upsertRegisteredAccount(updatedEntry);
+
+  // Update our own friend code inside local group member/admin lists
+  const allChats = await session.listChats();
+  for (const c of allChats) {
+    if (c.isGroup && c.groupMembers) {
+      const hasSelf = c.groupMembers.some(
+        (m) => normalizeFriendCode(m.friendCode) === oldNorm
+      );
+      if (hasSelf) {
+        await session.saveChat({
+          ...c,
+          groupMembers: c.groupMembers.map((m) =>
+            normalizeFriendCode(m.friendCode) === oldNorm
+              ? { ...m, friendCode: cleanCode }
+              : m
+          ),
+          groupAdmins: (c.groupAdmins ?? []).map((a) =>
+            normalizeFriendCode(a) === oldNorm ? newNorm : a
+          ),
+        });
+      }
+    }
+  }
+
+  const refreshedChats = await session.listChats();
+  batch(() => {
+    setActiveIdentity(updatedIdentity);
+    setActiveRegistryEntry(updatedEntry);
+    setChats(refreshedChats);
+  });
+  await refreshRegistryList();
+
+  // Reconnect and pin the new friend code on the relay immediately
+  liveMessenger.start(updatedIdentity);
+
+  let notifiedCount = 0;
+  if (shareWithContacts) {
+    const peerCodes = new Set<string>();
+    for (const c of updatedIdentity.contacts ?? []) {
+      const norm = normalizeFriendCode(c.friendCode);
+      if (norm && norm !== oldNorm && norm !== newNorm && !isCodeBlocked(norm)) {
+        peerCodes.add(c.friendCode);
+      }
+    }
+    for (const c of refreshedChats) {
+      if (!c.isGroup) {
+        const norm = normalizeFriendCode(c.peerFriendCode);
+        if (norm && norm !== oldNorm && norm !== newNorm && !isCodeBlocked(norm)) {
+          peerCodes.add(c.peerFriendCode);
+        }
+      } else if (c.groupMembers) {
+        for (const m of c.groupMembers) {
+          const norm = normalizeFriendCode(m.friendCode);
+          if (norm && norm !== oldNorm && norm !== newNorm && !isCodeBlocked(norm)) {
+            peerCodes.add(m.friendCode);
+          }
+        }
+      }
+    }
+
+    if (peerCodes.size > 0) {
+      const now = Date.now();
+      const sig = await signMessageContent(
+        `code-change:${oldNorm}:${newNorm}`,
+        now,
+        updatedIdentity.signingPrivateJwk
+      );
+      for (const peerCode of peerCodes) {
+        liveMessenger.send({
+          type: 'code-change',
+          messageId: `code_${bytesToHex(randomBytes(6))}`,
+          toFriendCode: peerCode,
+          fromFriendCode: cleanCode,
+          oldFriendCode: oldCode,
+          newFriendCode: cleanCode,
+          fromName: updatedIdentity.displayName,
+          fromHandle: updatedIdentity.handle,
+          fromAvatarColor: updatedIdentity.avatarColor,
+          fromSigningPublicJwk: updatedIdentity.signingPublicJwk,
+          fromEncryptionPublicJwk: updatedIdentity.encryptionPublicJwk,
+          timestamp: now,
+          signature: sig,
+        });
+      }
+      notifiedCount = peerCodes.size;
+    }
+  }
+
+  pushAuditEvent('FRIEND_CODE_CHANGED', `Changed friend code from #${oldCode} to #${cleanCode}.`);
+  showToast(
+    'success',
+    notifiedCount > 0
+      ? `Friend code updated to #${cleanCode} — shared with ${notifiedCount} contact(s).`
+      : `Friend code updated to #${cleanCode}.`
+  );
 }
 
 export async function updateActiveAccountPinAction(newPin: string | null) {

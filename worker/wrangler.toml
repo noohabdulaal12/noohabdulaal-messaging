@@ -5,7 +5,7 @@ compatibility_date = "2025-01-01"
 # Attach this Worker to your subdomain on Cloudflare:
 # Option A (recommended): dedicated relay subdomain
 routes = [
-  { pattern = "relay.messaging.noohabdulaal.com", custom_domain = true }
+  { pattern = "messaging-relay.noohabdulaal.com", custom_domain = true }
 ]
 
 # Option B (same-origin route instead of subdomain):

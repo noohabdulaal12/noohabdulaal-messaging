@@ -602,11 +602,7 @@ export function ChatWorkspace() {
 
               <div class="messages-scroll">
                 <For each={messages()}>
-                  {(msg) => {
-                    const canDelete = () =>
-                      msg.sender === 'self' || msg.deliveryStatus === 'pending';
-
-                    return (
+                  {(msg) => (
                       <div
                         class="message-row"
                         classList={{
@@ -706,22 +702,27 @@ export function ChatWorkspace() {
                                 {msg.signatureVerified !== false ? '✓' : '!'}
                               </span>
                             </Show>
-                            <Show when={canDelete()}>
-                              <button
-                                type="button"
-                                class="msg-del-btn"
-                                title="Delete message"
-                                aria-label="Delete message"
-                                onClick={() => void deleteMessageAction(msg.id)}
-                              >
-                                ×
-                              </button>
-                            </Show>
+                            <button
+                              type="button"
+                              class="msg-del-btn"
+                              title={
+                                msg.sender === 'self'
+                                  ? 'Delete for everyone'
+                                  : 'Delete for me'
+                              }
+                              aria-label={
+                                msg.sender === 'self'
+                                  ? 'Delete for everyone'
+                                  : 'Delete for me'
+                              }
+                              onClick={() => void deleteMessageAction(msg.id)}
+                            >
+                              ×
+                            </button>
                           </div>
                         </div>
                       </div>
-                    );
-                  }}
+                  )}
                 </For>
               </div>
 

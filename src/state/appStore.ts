@@ -1044,6 +1044,35 @@ export async function leaveGroupAction(groupId: string) {
   showToast('info', `Left group "${groupChat.peerName}"`);
 }
 
+function mergeGroupMembers(
+  existing: GroupMember[],
+  incoming: GroupMember[]
+): GroupMember[] {
+  const byCode = new Map<string, GroupMember>();
+  for (const m of existing) {
+    byCode.set(normalizeFriendCode(m.friendCode), m);
+  }
+  for (const m of incoming) {
+    const norm = normalizeFriendCode(m.friendCode);
+    const prev = byCode.get(norm);
+    if (!prev) {
+      byCode.set(norm, m);
+    } else {
+      byCode.set(norm, {
+        ...prev,
+        name:
+          m.name && normalizeFriendCode(m.name) !== norm
+            ? m.name
+            : prev.name,
+        handle: m.handle ?? prev.handle,
+        avatarColor: m.avatarColor ?? prev.avatarColor,
+        isAdmin: prev.isAdmin || m.isAdmin,
+      });
+    }
+  }
+  return Array.from(byCode.values());
+}
+
 export async function deleteMessageAction(messageId: string) {
   const session = activeDbSession;
   const identity = activeIdentity();
@@ -1052,14 +1081,6 @@ export async function deleteMessageAction(messageId: string) {
 
   const target = messages().find((m) => m.id === messageId);
   if (!target) return;
-
-  // Enforce sender-only or unsent deletion rule
-  const canDelete =
-    target.sender === 'self' || target.deliveryStatus === 'pending';
-  if (!canDelete) {
-    showToast('error', 'Only the sender can delete a sent message.');
-    return;
-  }
 
   const remaining = messages().filter((m) => m.id !== messageId);
   const lastMsg = remaining[remaining.length - 1];
@@ -1091,7 +1112,8 @@ export async function deleteMessageAction(messageId: string) {
     liveMessenger.sendSelfSync('sync-delete', payload);
   });
 
-  // Propagate deletion only if the message was already sent by us
+  // Propagate remote deletion ("delete for everyone") ONLY if we are the sender and it was already sent.
+  // For other people's messages, this deletes locally only ("delete for me").
   if (target.sender === 'self' && target.deliveryStatus !== 'pending') {
     const now = Date.now();
     const delSig = await signMessageContent(
@@ -1213,8 +1235,9 @@ async function saveIncomingAttachmentMessage(options: {
   if (!session || !identity || !session.isOpen()) return;
 
   const normalizedSender = normalizeFriendCode(options.fromFriendCode);
-  let targetChat = chats().find(
-    (c) => normalizeFriendCode(c.peerFriendCode) === normalizedSender
+  const existingDirectChats = await session.listChats();
+  let targetChat = existingDirectChats.find(
+    (c) => !c.isGroup && normalizeFriendCode(c.peerFriendCode) === normalizedSender
   );
 
   const preview = options.attachment
@@ -1251,6 +1274,8 @@ async function saveIncomingAttachmentMessage(options: {
     id: options.messageId,
     chatId: targetChat.id,
     sender: 'peer',
+    senderName: options.fromName || options.fromHandle || options.fromFriendCode,
+    senderFriendCode: options.fromFriendCode,
     content: options.content,
     timestamp: options.timestamp,
     signature: options.signature,
@@ -1644,13 +1669,22 @@ async function handleIncomingLiveMessage(packet: LiveChatPacket) {
       return;
     }
 
+    // If the key rotated (member removed/left), replace member list authoritatively;
+    // otherwise merge so concurrent joins via GRP1 codes never wipe each other out!
+    const keyRotated = Boolean(updGroupKey && updGroupKey !== existing.groupKeyBase64);
+    const nextMembers = updMembers
+      ? keyRotated
+        ? updMembers
+        : mergeGroupMembers(existing.groupMembers ?? [], updMembers)
+      : existing.groupMembers ?? [];
+
     const updatedGroup: ChatThread = {
       ...existing,
       peerName: updGroupName ?? existing.peerName,
       groupKeyBase64: updGroupKey ?? existing.groupKeyBase64,
-      groupMembers: updMembers ?? existing.groupMembers,
+      groupMembers: nextMembers,
       groupAdmins: updAdmins ?? existing.groupAdmins,
-      peerHandle: `${(updMembers ?? existing.groupMembers ?? []).length} members`,
+      peerHandle: `${nextMembers.length} members`,
       updatedAt: Math.max(existing.updatedAt, packet.timestamp),
     };
     await session.saveChat(updatedGroup);
@@ -1747,6 +1781,21 @@ async function handleIncomingLiveMessage(packet: LiveChatPacket) {
       const updatedChats = await session.listChats();
       setChats(updatedChats);
       showToast('info', `Added to group "${inviteGroupName}"`);
+    } else {
+      // Heal existing group if re-invited with updated key or member list
+      const merged = mergeGroupMembers(
+        existing.groupMembers ?? [],
+        inviteMembers ?? []
+      );
+      await session.saveChat({
+        ...existing,
+        peerName: inviteGroupName,
+        groupKeyBase64: inviteGroupKey,
+        groupMembers: merged,
+        groupAdmins: inviteAdmins ?? existing.groupAdmins,
+        peerHandle: `${merged.length} members`,
+      });
+      setChats(await session.listChats());
     }
     return;
   }
@@ -1824,12 +1873,26 @@ async function handleIncomingLiveMessage(packet: LiveChatPacket) {
       packet.fromSigningPublicJwk
     );
 
+    // Self-heal group member list on every incoming group message so replies always reach everyone
+    const senderMember: GroupMember = {
+      friendCode: packet.fromFriendCode,
+      name: packet.fromName || packet.fromHandle || packet.fromFriendCode,
+      handle: packet.fromHandle,
+      avatarColor: packet.fromAvatarColor,
+    };
+    const healedMembers = mergeGroupMembers(groupThread.groupMembers ?? [], [
+      senderMember,
+      ...(packet.groupMembers ?? []),
+    ]);
+
     const preview = decodedAttachment
       ? `${packet.fromName}: 📎 ${decodedAttachment.fileName}`
       : `${packet.fromName}: ${decodedContent}`;
 
     const updatedGroup: ChatThread = {
       ...groupThread,
+      groupMembers: healedMembers,
+      peerHandle: `${healedMembers.length} members`,
       lastMessagePreview: preview,
       updatedAt: Math.max(groupThread.updatedAt, packet.timestamp),
     };
@@ -2361,13 +2424,19 @@ export async function sendChatMessageAction(
 
   if (sender === 'self' && signature) {
     if (chat.isGroup && chat.groupId && chat.groupMembers) {
+      // Read latest groupMembers from IndexedDB so fan-out never uses a stale list
+      const freshChats = await session.listChats();
+      const freshGroup =
+        freshChats.find((c) => c.id === chat.id || c.groupId === chat.groupId) ?? chat;
+      const membersToNotify = freshGroup.groupMembers ?? chat.groupMembers;
       const ownNorm = normalizeFriendCode(identity.friendCode);
-      for (const member of chat.groupMembers) {
+      for (const member of membersToNotify) {
         if (normalizeFriendCode(member.friendCode) === ownNorm) continue;
         liveMessenger.send({
           type: 'group-message',
           messageId: msg.id,
           groupId: chat.groupId,
+          groupMembers: membersToNotify,
           toFriendCode: member.friendCode,
           fromFriendCode: identity.friendCode,
           fromName: identity.displayName,

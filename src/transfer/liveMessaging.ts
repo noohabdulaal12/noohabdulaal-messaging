@@ -243,6 +243,7 @@ export class LiveMessenger {
   public stop() {
     this.disposed = true;
     this.isRegistered = false;
+    this.seenIds.clear();
     this.stopHeartbeat();
 
     if (this.reconnectTimer) {
@@ -409,8 +410,6 @@ export class LiveMessenger {
   public send(packet: LiveChatPacket) {
     const normalizedTarget = normalizeFriendCode(packet.toFriendCode);
     if (!normalizedTarget) return;
-
-    this.recordSeen(packet.messageId);
 
     const outgoing: LiveChatPacket = {
       ...packet,

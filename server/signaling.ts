@@ -69,6 +69,7 @@ type ClientSignalPacket =
   | { type: 'chat-ack'; messageId: string }
   | { type: 'chat-send'; toCode: string; packet: unknown }
   | { type: 'chat-self-sync'; payload: unknown }
+  | { type: 'call-signal'; toCode: string; payload: unknown }
   | { type: 'file-offer'; toCode: string; roomCode: string; fileMeta: unknown }
   | { type: 'ping' };
 
@@ -168,6 +169,19 @@ export function startSignalingServer(port: number = PORT) {
     if (req.method === 'OPTIONS') {
       res.writeHead(204, CORS_HEADERS);
       res.end();
+      return;
+    }
+
+    if (req.url === '/turn-credentials' && req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'application/json', ...CORS_HEADERS });
+      res.end(
+        JSON.stringify({
+          iceServers: [
+            { urls: 'stun:stun.cloudflare.com:3478' },
+            { urls: 'stun:stun.l.google.com:19302' },
+          ],
+        })
+      );
       return;
     }
 
@@ -479,6 +493,31 @@ export function startSignalingServer(port: number = PORT) {
               sendJson(target, { type: 'chat-self-sync', payload: msg.payload });
             }
           }
+        }
+        return;
+      }
+
+      if (msg.type === 'call-signal') {
+        const toCode = normalizePairingCode(msg.toCode || '');
+        const fromCode = socketToChatCode.get(ws);
+        if (!toCode || !fromCode) return;
+        const recipients = chatSocketsByCode.get(toCode);
+        let delivered = 0;
+        if (recipients) {
+          for (const target of recipients) {
+            if (target !== ws && target.readyState === WebSocket.OPEN) {
+              sendJson(target, {
+                type: 'call-signal',
+                fromCode,
+                payload: msg.payload,
+              });
+              delivered++;
+            }
+          }
+        }
+        const payloadObj = msg.payload as { kind?: string } | undefined;
+        if (delivered === 0 && payloadObj?.kind === 'offer') {
+          sendJson(ws, { type: 'call-unavailable', toCode });
         }
         return;
       }

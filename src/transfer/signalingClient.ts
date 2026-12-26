@@ -91,6 +91,34 @@ export function getBlobEndpointUrl(dropId: string): string {
   return `/blob/${dropId}`;
 }
 
+export function getTurnCredentialsUrl(): string {
+  const envUrl =
+    typeof import.meta !== 'undefined' &&
+    import.meta.env &&
+    typeof import.meta.env.VITE_SIGNALING_URL === 'string'
+      ? import.meta.env.VITE_SIGNALING_URL.trim()
+      : '';
+
+  if (envUrl) {
+    try {
+      const parsed = new URL(envUrl);
+      const httpProto = parsed.protocol === 'wss:' ? 'https:' : 'http:';
+      return `${httpProto}//${parsed.host}/turn-credentials`;
+    } catch {
+      // fall through
+    }
+  }
+
+  if (
+    typeof window !== 'undefined' &&
+    window.location.hostname === 'messaging.noohabdulaal.com'
+  ) {
+    return 'https://messaging-relay.noohabdulaal.com/turn-credentials';
+  }
+
+  return '/turn-credentials';
+}
+
 export class SignalingClient {
   private ws: WebSocket | null = null;
   private listeners = new Set<(event: ServerSignalEvent) => void>();

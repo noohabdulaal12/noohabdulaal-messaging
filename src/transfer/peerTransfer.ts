@@ -20,6 +20,7 @@ import {
   type TransferControlMessage,
   type TransferMetaMessage,
 } from './chunkProtocol';
+import { getIceServers } from './iceServers';
 import {
   normalizePairingCodeInput,
   SignalingClient,
@@ -103,18 +104,12 @@ export async function decodeManualSdpToken(
   return { type: parsed.type, sdp: parsed.sdp };
 }
 
-function createPeerConnection(usePublicStun: boolean): RTCPeerConnection {
+async function createPeerConnection(usePublicStun: boolean): Promise<RTCPeerConnection> {
   if (typeof RTCPeerConnection === 'undefined') {
     throw new Error('WebRTC RTCPeerConnection is not available in this browser.');
   }
-  return new RTCPeerConnection({
-    iceServers: usePublicStun
-      ? [
-          { urls: 'stun:stun.cloudflare.com:3478' },
-          { urls: 'stun:stun.l.google.com:19302' },
-        ]
-      : [],
-  });
+  const iceServers = await getIceServers(usePublicStun);
+  return new RTCPeerConnection({ iceServers });
 }
 
 function waitForIceGatheringComplete(
@@ -542,7 +537,7 @@ export async function startSignaledReceiverSession(options: {
   onError: (err: Error) => void;
 }): Promise<TransferSessionController & { signalingUrl: string }> {
   const signaling = new SignalingClient();
-  const pc = createPeerConnection(Boolean(options.usePublicStun));
+  const pc = await createPeerConnection(Boolean(options.usePublicStun));
   const code = normalizePairingCodeInput(options.pairingCode);
   const pendingIce: RTCIceCandidateInit[] = [];
   let remoteDescSet = false;
@@ -683,7 +678,7 @@ export async function startSignaledSenderSession(options: {
   onProgress: (snap: TransferProgressSnapshot) => void;
 }): Promise<TransferSessionController> {
   const signaling = new SignalingClient();
-  const pc = createPeerConnection(Boolean(options.usePublicStun));
+  const pc = await createPeerConnection(Boolean(options.usePublicStun));
   const code = normalizePairingCodeInput(options.pairingCode);
   const pendingIce: RTCIceCandidateInit[] = [];
   let remoteDescSet = false;
@@ -833,7 +828,7 @@ export async function createManualSdpSender(options: {
   acceptAnswerToken: (answerToken: string) => Promise<void>;
   cancel: () => void;
 }> {
-  const pc = createPeerConnection(Boolean(options.usePublicStun));
+  const pc = await createPeerConnection(Boolean(options.usePublicStun));
   const dc = pc.createDataChannel('messaging-backup-stream', { ordered: true });
 
   const cancel = () => {
@@ -944,7 +939,7 @@ export async function createManualSdpReceiver(options: {
     throw new Error('Expected an Offer SDP token from the sending device.');
   }
 
-  const pc = createPeerConnection(Boolean(options.usePublicStun));
+  const pc = await createPeerConnection(Boolean(options.usePublicStun));
   const cancel = () => {
     try {
       pc.close();

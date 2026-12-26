@@ -116,6 +116,8 @@ export class LiveMessenger {
   private onSelfSync?: (env: SelfSyncEnvelope) => void;
   private onStatusChange?: (status: RelayConnectionStatus) => void;
   private onRelayError?: (message: string) => void;
+  private onCallSignal?: (fromCode: string, payload: unknown) => void;
+  private onCallUnavailable?: (toCode: string) => void;
 
   private disposed = false;
   private isRegistered = false;
@@ -140,13 +142,36 @@ export class LiveMessenger {
     onFileOffer?: (offer: IncomingFileOffer) => void,
     onSelfSync?: (env: SelfSyncEnvelope) => void,
     onStatusChange?: (status: RelayConnectionStatus) => void,
-    onRelayError?: (message: string) => void
+    onRelayError?: (message: string) => void,
+    onCallSignal?: (fromCode: string, payload: unknown) => void,
+    onCallUnavailable?: (toCode: string) => void
   ) {
     this.onMessage = onMessage;
     this.onFileOffer = onFileOffer;
     this.onSelfSync = onSelfSync;
     this.onStatusChange = onStatusChange;
     this.onRelayError = onRelayError;
+    this.onCallSignal = onCallSignal;
+    this.onCallUnavailable = onCallUnavailable;
+  }
+
+  public sendCallSignal(toFriendCode: string, payload: unknown): boolean {
+    const normalized = normalizeFriendCode(toFriendCode);
+    if (!normalized || !this.ws || this.ws.readyState !== WebSocket.OPEN || !this.isRegistered) {
+      return false;
+    }
+    try {
+      this.ws.send(
+        JSON.stringify({
+          type: 'call-signal',
+          toCode: normalized,
+          payload,
+        })
+      );
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   private setStatus(status: RelayConnectionStatus) {
@@ -645,6 +670,16 @@ export class LiveMessenger {
               };
               for (const fn of resolvers) fn(result);
             }
+            return;
+          }
+
+          if (data.type === 'call-signal' && data.payload) {
+            this.onCallSignal?.(String(data.fromCode ?? ''), data.payload);
+            return;
+          }
+
+          if (data.type === 'call-unavailable') {
+            this.onCallUnavailable?.(String(data.toCode ?? ''));
             return;
           }
 

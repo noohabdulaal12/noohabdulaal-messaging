@@ -22,6 +22,8 @@ import {
   sendChatMessageAction,
   sendFileAttachmentAction,
   showToast,
+  startVoiceCallAction,
+  voiceCallState,
 } from '../state/appStore';
 
 function formatTime(ts: number): string {
@@ -508,6 +510,17 @@ export function ChatWorkspace() {
 
                 <div class="row-actions">
                   <Show when={!chat().isGroup}>
+                    <button
+                      type="button"
+                      class="btn btn-ghost btn-xs"
+                      disabled={voiceCallState().status !== 'idle'}
+                      onClick={() =>
+                        void startVoiceCallAction(chat().peerFriendCode, chat().peerName)
+                      }
+                      title="Start encrypted voice call"
+                    >
+                      📞 Call
+                    </button>
                     <button
                       type="button"
                       class="btn btn-ghost btn-xs"

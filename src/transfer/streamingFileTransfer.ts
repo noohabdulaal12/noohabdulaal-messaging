@@ -8,6 +8,7 @@ import {
   BUFFERED_HIGH_WATER_MARK,
   BUFFERED_LOW_THRESHOLD,
 } from './chunkProtocol';
+import { getIceServers } from './iceServers';
 import {
   normalizePairingCodeInput,
   SignalingClient,
@@ -141,15 +142,9 @@ export async function decryptStreamChunk(
   return { chunkIndex, plainBytes: new Uint8Array(plainBuf) };
 }
 
-function createPeerConnection(usePublicStun: boolean): RTCPeerConnection {
-  return new RTCPeerConnection({
-    iceServers: usePublicStun
-      ? [
-          { urls: 'stun:stun.cloudflare.com:3478' },
-          { urls: 'stun:stun.l.google.com:19302' },
-        ]
-      : [],
-  });
+async function createPeerConnection(usePublicStun: boolean): Promise<RTCPeerConnection> {
+  const iceServers = await getIceServers(usePublicStun);
+  return new RTCPeerConnection({ iceServers });
 }
 
 function waitForBufferedLow(dc: RTCDataChannel): Promise<void> {
@@ -204,7 +199,7 @@ export async function streamLargeFileOverWebRtc(options: {
   onProgress?: (sentBytes: number, totalBytes: number) => void;
 }): Promise<void> {
   const signaling = new SignalingClient();
-  const pc = createPeerConnection(options.usePublicStun);
+  const pc = await createPeerConnection(options.usePublicStun);
   const code = normalizePairingCodeInput(options.roomCode);
   const pendingIce: RTCIceCandidateInit[] = [];
   let remoteDescSet = false;
@@ -349,7 +344,7 @@ export async function receiveLargeFileOverWebRtc(options: {
   onError: (err: Error) => void;
 }): Promise<void> {
   const signaling = new SignalingClient();
-  const pc = createPeerConnection(options.usePublicStun);
+  const pc = await createPeerConnection(options.usePublicStun);
   const code = normalizePairingCodeInput(options.roomCode);
   const pendingIce: RTCIceCandidateInit[] = [];
   let remoteDescSet = false;

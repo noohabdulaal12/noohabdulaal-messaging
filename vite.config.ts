@@ -17,6 +17,9 @@ export default defineConfig({
       '/blob': {
         target: `http://127.0.0.1:${SIGNALING_PORT}`,
       },
+      '/turn-credentials': {
+        target: `http://127.0.0.1:${SIGNALING_PORT}`,
+      },
     },
   },
   build: {

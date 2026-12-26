@@ -49,6 +49,17 @@ Expected response:
 ### Optional: Same-Origin Route Instead of `relay.` Subdomain
 If you prefer `wss://messaging.noohabdulaal.com/ws-signaling` instead of a second subdomain, uncomment **Option B** in `worker/wrangler.toml` (and add a route for `messaging.noohabdulaal.com/blob/*` as well), then leave `VITE_SIGNALING_URL` blank.
 
+### Optional: Enable Cloudflare Realtime TURN (1 TB/mo free) for Voice Calls & Strict Cellular NATs
+Voice calls and WebRTC P2P transfers work via free Cloudflare STUN by default, and automatically upgrade to **Cloudflare Realtime TURN** as soon as you set two Worker secrets:
+1. In **Cloudflare Dashboard → Calls / Realtime → TURN**, click **Create TURN Key** and copy the **Key ID** and **API Token**.
+2. From `worker/`, store both secrets on your relay Worker:
+   ```powershell
+   cd worker
+   npx wrangler secret put TURN_KEY_ID
+   npx wrangler secret put TURN_KEY_API_TOKEN
+   ```
+3. Verify `curl.exe https://messaging-relay.noohabdulaal.com/health` now shows `"turnEnabled": true`.
+
 ### Optional: Enable Cloudflare R2 for Larger Offline Files (up to 15 MB)
 Without R2, offline blind encrypted file/voice drops are stored in Durable Object SQLite (up to **1.5 MB**). To raise that limit to **15 MB**:
 1. Create a bucket: `npx wrangler r2 bucket create noohabdulaal-messaging-media`

@@ -7,7 +7,15 @@ export interface Env {
   RELAY_ROOM: DurableObjectNamespace;
   /** Optional Cloudflare R2 bucket for larger offline encrypted file drops (up to 15 MB+). */
   MEDIA_BUCKET?: R2Bucket;
+  /** Optional Cloudflare Realtime TURN credentials (set via `wrangler secret put`). */
+  TURN_KEY_ID?: string;
+  TURN_KEY_API_TOKEN?: string;
 }
+
+const DEFAULT_STUN_SERVERS = [
+  { urls: 'stun:stun.cloudflare.com:3478' },
+  { urls: 'stun:stun.l.google.com:19302' },
+];
 
 const MAX_PACKET_BYTES = 64 * 1024;
 const OFFLINE_TTL_MS = 14 * 24 * 60 * 60 * 1000;
@@ -153,6 +161,7 @@ export default {
           offlineQueue: true,
           challengeAuth: true,
           encryptedDrops: env.MEDIA_BUCKET ? 'r2' : 'sqlite',
+          turnEnabled: Boolean(env.TURN_KEY_ID && env.TURN_KEY_API_TOKEN),
         }),
         {
           headers: {
@@ -161,6 +170,38 @@ export default {
           },
         }
       );
+    }
+
+    // --- Ephemeral Cloudflare Realtime TURN Credentials (/turn-credentials) ---
+    if (url.pathname === '/turn-credentials' && request.method === 'GET') {
+      if (env.TURN_KEY_ID && env.TURN_KEY_API_TOKEN) {
+        try {
+          const cfRes = await fetch(
+            `https://rtc.live.cloudflare.com/v1/turn/keys/${encodeURIComponent(env.TURN_KEY_ID)}/credentials/generate-ice-servers`,
+            {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${env.TURN_KEY_API_TOKEN}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({ ttl: 3600 }),
+            }
+          );
+          if (cfRes.ok) {
+            const data = (await cfRes.json()) as { iceServers?: unknown };
+            if (Array.isArray(data.iceServers)) {
+              return new Response(JSON.stringify({ iceServers: data.iceServers }), {
+                headers: { 'Content-Type': 'application/json', ...CORS_HEADERS },
+              });
+            }
+          }
+        } catch {
+          // Fall through gracefully to STUN-only
+        }
+      }
+      return new Response(JSON.stringify({ iceServers: DEFAULT_STUN_SERVERS }), {
+        headers: { 'Content-Type': 'application/json', ...CORS_HEADERS },
+      });
     }
 
     // --- Blind Encrypted Temporary File Drop Endpoints (/blob/:id) ---
@@ -776,6 +817,32 @@ export class RelayRoom implements DurableObject {
         if (this.getMeta(target).chatCode === meta.chatCode) {
           safeSend(target, { type: 'chat-self-sync', payload: msg.payload });
         }
+      }
+      return;
+    }
+
+    // --- 1-to-1 Encrypted WebRTC Voice Call Signaling ---
+    if (type === 'call-signal') {
+      const toCode = normalizeCode(String(msg.toCode ?? ''));
+      const meta = this.getMeta(ws);
+      if (!toCode || !meta.chatCode) return;
+
+      let delivered = 0;
+      for (const target of this.ctx.getWebSockets()) {
+        if (target === ws) continue;
+        if (this.getMeta(target).chatCode === toCode) {
+          safeSend(target, {
+            type: 'call-signal',
+            fromCode: meta.chatCode,
+            payload: msg.payload,
+          });
+          delivered++;
+        }
+      }
+
+      const payloadObj = msg.payload as { kind?: string } | undefined;
+      if (delivered === 0 && payloadObj?.kind === 'offer') {
+        safeSend(ws, { type: 'call-unavailable', toCode });
       }
       return;
     }

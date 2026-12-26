@@ -1,6 +1,7 @@
 import { createSignal, Match, onMount, Show, Switch } from 'solid-js';
 import { AccountSidebar } from './components/AccountSidebar';
 import { BackupRestorePanel } from './components/BackupRestorePanel';
+import { CallBar } from './components/CallBar';
 import { ChatWorkspace } from './components/ChatWorkspace';
 import { DeviceTransferPanel } from './components/DeviceTransferPanel';
 import { OnboardingModal } from './components/OnboardingModal';
@@ -179,6 +180,8 @@ export function App() {
             </Show>
           </div>
         </header>
+
+        <CallBar />
 
         <Show when={toastBanner()}>
           {(toast) => (

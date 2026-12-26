@@ -357,6 +357,48 @@ textarea {
   background: var(--danger);
 }
 
+.call-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 18px;
+  background: rgba(99, 102, 241, 0.14);
+  border-bottom: 1px solid var(--border);
+  font-size: 13px;
+}
+
+.call-bar.connected {
+  background: rgba(16, 185, 129, 0.14);
+}
+
+.call-bar.ringing {
+  background: rgba(245, 158, 11, 0.15);
+}
+
+.call-bar-info {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.call-pulse {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--emerald);
+  animation: pulse 1s infinite ease-in-out;
+}
+
+.btn-accept {
+  background: var(--emerald);
+  color: #fff;
+}
+
+.btn-accept:hover:not(:disabled) {
+  opacity: 0.9;
+}
+
 .code-chip {
   background: var(--bg-surface);
   border: 1px solid var(--border);

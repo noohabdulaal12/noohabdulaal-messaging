@@ -48,6 +48,11 @@ import {
 } from '../transfer/streamingFileTransfer';
 import { getBlobEndpointUrl } from '../transfer/signalingClient';
 import {
+  VoiceCallManager,
+  type CallSignalPayload,
+  type VoiceCallSnapshot,
+} from '../transfer/voiceCall';
+import {
   authenticateLocalPasskey,
   isPlatformAuthenticatorAvailable,
   isWebAuthnSupported,
@@ -107,6 +112,13 @@ export interface CreateAccountInput {
 }
 
 const [relayStatus, setRelayStatus] = createSignal<RelayConnectionStatus>('offline');
+const [voiceCallState, setVoiceCallState] = createSignal<VoiceCallSnapshot>({
+  status: 'idle',
+  peerCode: null,
+  peerName: null,
+  muted: false,
+  startedAt: null,
+});
 
 // Module-scoped non-reactive active IndexedDB connection handle & live messenger
 let activeDbSession: ProfileDbSession | null = null;
@@ -133,8 +145,42 @@ const liveMessenger = new LiveMessenger(
   },
   (errMsg) => {
     showToast('error', errMsg);
+  },
+  (fromCode, payload) => {
+    void voiceCallManager.handleSignal(fromCode, payload as CallSignalPayload);
+  },
+  () => {
+    voiceCallManager.handleUnavailable();
   }
 );
+
+const voiceCallManager = new VoiceCallManager({
+  sendSignal: (toCode, payload) => liveMessenger.sendCallSignal(toCode, payload),
+  onStateChange: (snap) => setVoiceCallState(snap),
+  onNotice: (kind, text) => showToast(kind, text),
+});
+
+export async function startVoiceCallAction(peerCode: string, peerName: string) {
+  const identity = activeIdentity();
+  if (!identity) return;
+  await voiceCallManager.startCall(peerCode, peerName, identity.displayName);
+}
+
+export async function acceptVoiceCallAction() {
+  await voiceCallManager.acceptIncomingCall();
+}
+
+export function rejectVoiceCallAction() {
+  voiceCallManager.rejectIncomingCall();
+}
+
+export function hangupVoiceCallAction() {
+  voiceCallManager.hangup();
+}
+
+export function toggleVoiceMuteAction() {
+  voiceCallManager.toggleMute();
+}
 
 const [initialized, setInitialized] = createSignal(false);
 const [busy, setBusy] = createSignal(false);
@@ -209,6 +255,7 @@ export function getActiveDbSession(): ProfileDbSession | null {
  * and clears all SolidJS signals for the previous account.
  */
 export function closeAndClearActiveAccount(reason = 'Account switch') {
+  voiceCallManager.hangup();
   liveMessenger.stop();
   const closedDb = activeDbSession?.dbName ?? null;
   if (activeDbSession) {
@@ -2908,5 +2955,6 @@ export {
   showOnboardingModal,
   storageState,
   toastBanner,
+  voiceCallState,
   webAuthnInfo,
 };

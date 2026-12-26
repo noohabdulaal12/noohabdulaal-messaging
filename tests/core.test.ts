@@ -52,6 +52,11 @@ import {
   decodeManualSdpToken,
   encodeManualSdpToken,
 } from '../src/transfer/peerTransfer';
+import {
+  decryptStreamChunk,
+  encryptStreamChunk,
+  generateStreamEncryptionMaterial,
+} from '../src/transfer/streamingFileTransfer';
 
 describe('Messaging (messaging.noohabdulaal.com) Core Suite', () => {
   it('generates numberless ECDSA/ECDH identities, signs messages, and derives ECDH shared keys', async () => {
@@ -542,5 +547,29 @@ describe('Messaging (messaging.noohabdulaal.com) Core Suite', () => {
     } finally {
       instance.close();
     }
+  });
+
+  it('encrypts/decrypts streaming P2P chunks with unique IVs and rejects reordered chunkIndex AAD', async () => {
+    const mat = await generateStreamEncryptionMaterial();
+    const chunk0 = randomBytes(64 * 1024);
+    const chunk1 = randomBytes(1024);
+
+    const frame0 = await encryptStreamChunk(chunk0, mat.key, mat.ivPrefix, 0);
+    const frame1 = await encryptStreamChunk(chunk1, mat.key, mat.ivPrefix, 1);
+
+    const dec0 = await decryptStreamChunk(frame0, mat.key, mat.ivPrefix);
+    const dec1 = await decryptStreamChunk(frame1, mat.key, mat.ivPrefix);
+
+    expect(dec0.chunkIndex).toBe(0);
+    expect(dec0.plainBytes).toEqual(chunk0);
+    expect(dec1.chunkIndex).toBe(1);
+    expect(dec1.plainBytes).toEqual(chunk1);
+
+    // Tampering with the wire chunkIndex header must fail AES-GCM AAD verification
+    const tampered = frame1.slice(0);
+    new DataView(tampered).setUint32(0, 99, false);
+    await expect(
+      decryptStreamChunk(tampered, mat.key, mat.ivPrefix)
+    ).rejects.toThrow();
   });
 });

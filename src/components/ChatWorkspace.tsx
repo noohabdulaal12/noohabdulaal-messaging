@@ -574,7 +574,18 @@ export function ChatWorkspace() {
                                               {formatFileSize(att().sizeBytes)}
                                             </span>
                                           </div>
-                                          <Show when={att().dataBase64}>
+                                          <Show
+                                            when={att().dataBase64}
+                                            fallback={
+                                              <Show when={att().savedToDisk}>
+                                                <span class="muted-xs">
+                                                  {msg.sender === 'self'
+                                                    ? 'Sent'
+                                                    : 'Saved to downloads'}
+                                                </span>
+                                              </Show>
+                                            }
+                                          >
                                             <button
                                               type="button"
                                               class="btn btn-secondary btn-xs"

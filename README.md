@@ -24,7 +24,7 @@ A local-first, web-only messaging app built with **SolidJS + TypeScript + Vite**
   - **Sender-only / unsent message deletion** verified by signature and tombstoned across synced devices.
 - **Hybrid Encrypted File & Voice Sharing**
   - Client-side `AES-256-GCM` encryption with `SHA-256` integrity verification.
-  - Streams **directly P2P via WebRTC DataChannels** when the recipient is online.
+  - Streams **directly P2P via WebRTC DataChannels** when the recipient is online — files over **15 MB** use constant-memory **64 KB chunk-by-chunk `AES-256-GCM` streaming straight to disk (OPFS)** with **no size limit**.
   - Falls back to a **blind encrypted temporary drop** (`/blob/:dropId`, 7-day TTL) with **ECDSA-authenticated `PUT` uploads** (`401` on unauthenticated requests) — Durable Object SQLite up to 1.5 MB out-of-the-box, or optional **Cloudflare R2** up to 15 MB.
   - Built-in **voice messages** via native `MediaRecorder` (`audio/webm` / `audio/mp4` fallback).
 - **Live Open-Device Sync**

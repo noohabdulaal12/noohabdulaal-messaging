@@ -63,8 +63,10 @@ export interface ChatAttachment {
   sizeBytes: number;
   sha256: string;
   transport: 'p2p' | 'encrypted-drop';
-  /** Decrypted file bytes encoded as base64 in this account's own isolated IndexedDB */
+  /** Decrypted file bytes encoded as base64 in this account's own isolated IndexedDB (≤ 15 MB) */
   dataBase64?: string;
+  /** True when a large direct P2P file (> 15 MB) was saved straight to downloads instead of IndexedDB */
+  savedToDisk?: boolean;
   /** Blind encrypted drop reference (removed after recipient downloads & ACKs) */
   dropId?: string;
   keyBase64?: string;

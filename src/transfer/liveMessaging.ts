@@ -41,14 +41,17 @@ export interface IncomingFileOffer {
   fromCode: string;
   roomCode: string;
   fileMeta: {
+    mode?: 'stream' | 'buffered';
     messageId: string;
     fileId: string;
     fileName: string;
     mimeType: string;
     sizeBytes: number;
-    sha256: string;
+    sha256?: string;
+    totalChunks?: number;
     keyBase64: string;
-    ivBase64: string;
+    ivBase64?: string;
+    ivPrefixBase64?: string;
     fromName: string;
     fromHandle: string;
     fromAvatarColor: string;

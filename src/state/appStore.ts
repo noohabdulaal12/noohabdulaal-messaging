@@ -34,6 +34,12 @@ import {
   startSignaledReceiverSession,
   startSignaledSenderSession,
 } from '../transfer/peerTransfer';
+import {
+  generateStreamEncryptionMaterial,
+  receiveLargeFileOverWebRtc,
+  STREAM_CHUNK_BYTES,
+  streamLargeFileOverWebRtc,
+} from '../transfer/streamingFileTransfer';
 import { getBlobEndpointUrl } from '../transfer/signalingClient';
 import {
   authenticateLocalPasskey,
@@ -1282,12 +1288,68 @@ async function handleIncomingSelfSync(env: SelfSyncEnvelope) {
   }
 }
 
+const INLINE_FILE_MAX_BYTES = 15 * 1024 * 1024; // 15 MB inline / encrypted drop limit
+
 async function handleIncomingFileOffer(offer: IncomingFileOffer) {
   const session = activeDbSession;
   if (!session || !session.isOpen()) return;
 
   const meta = offer.fileMeta;
   const useStun = typeof window !== 'undefined' && window.location.protocol === 'https:';
+
+  // Limitless constant-memory streaming mode for large P2P files (> 15 MB)
+  if (meta.mode === 'stream' && meta.ivPrefixBase64 && meta.totalChunks) {
+    showToast('info', `Receiving streamed P2P file: ${meta.fileName}...`);
+    try {
+      await receiveLargeFileOverWebRtc({
+        roomCode: offer.roomCode,
+        meta: {
+          messageId: meta.messageId,
+          fileId: meta.fileId,
+          fileName: meta.fileName,
+          mimeType: meta.mimeType,
+          sizeBytes: meta.sizeBytes,
+          totalChunks: meta.totalChunks,
+          keyBase64: meta.keyBase64,
+          ivPrefixBase64: meta.ivPrefixBase64,
+          fromName: meta.fromName,
+          fromHandle: meta.fromHandle,
+          fromAvatarColor: meta.fromAvatarColor,
+          fromFriendCode: meta.fromFriendCode,
+          timestamp: meta.timestamp,
+        },
+        usePublicStun: useStun,
+        onComplete: () => {
+          showToast('success', `Saved streamed file: ${meta.fileName}`);
+          void saveIncomingAttachmentMessage({
+            messageId: meta.messageId,
+            fromFriendCode: meta.fromFriendCode,
+            fromName: meta.fromName,
+            fromHandle: meta.fromHandle,
+            fromAvatarColor: meta.fromAvatarColor,
+            timestamp: meta.timestamp,
+            content: '',
+            e2eEncrypted: true,
+            attachment: {
+              fileId: meta.fileId,
+              fileName: meta.fileName,
+              mimeType: meta.mimeType,
+              sizeBytes: meta.sizeBytes,
+              sha256: 'stream-aes-gcm',
+              transport: 'p2p',
+              savedToDisk: true,
+            },
+          });
+        },
+        onError: (err) => {
+          showToast('error', `Stream failed: ${err.message}`);
+        },
+      });
+    } catch (err) {
+      showToast('error', err instanceof Error ? err.message : 'Stream setup failed.');
+    }
+    return;
+  }
 
   try {
     await startSignaledReceiverSession({
@@ -1301,7 +1363,7 @@ async function handleIncomingFileOffer(offer: IncomingFileOffer) {
           const plainBytes = await decryptFileBytes(
             archive.encryptedBytes,
             meta.keyBase64,
-            meta.ivBase64,
+            meta.ivBase64 ?? '',
             meta.sha256
           );
           await saveIncomingAttachmentMessage({
@@ -1318,7 +1380,7 @@ async function handleIncomingFileOffer(offer: IncomingFileOffer) {
               fileName: meta.fileName,
               mimeType: meta.mimeType,
               sizeBytes: meta.sizeBytes,
-              sha256: meta.sha256,
+              sha256: meta.sha256 ?? '',
               transport: 'p2p',
               dataBase64: bytesToBase64(plainBytes),
             },
@@ -1706,22 +1768,101 @@ export async function sendFileAttachmentAction(file: File) {
     showToast('error', 'Cannot send an empty file.');
     return;
   }
-  if (file.size > 15 * 1024 * 1024) {
-    showToast('error', 'File exceeds 15 MB limit.');
-    return;
-  }
 
-  const plainBytes = new Uint8Array(await file.arrayBuffer());
-  const encrypted = await encryptFileBytes(plainBytes);
-  const now = Date.now();
-  const messageId = `msg_${bytesToHex(randomBytes(6))}`;
-  const mimeType = file.type || 'application/octet-stream';
-
+  const isLargeFile = file.size > INLINE_FILE_MAX_BYTES;
   const isGroup = Boolean(chat.isGroup && chat.groupId && chat.groupKeyBase64);
   const lookup = isGroup ? null : await liveMessenger.lookupPeerKeys(chat.peerFriendCode);
   const peerEncKey = isGroup
     ? undefined
     : lookup?.encryptionPublicJwk ?? chat.peerEncryptionPublicJwk ?? undefined;
+
+  if (isLargeFile && (isGroup || !lookup?.online)) {
+    showToast(
+      'error',
+      'Files over 15 MB require a 1-to-1 recipient to be online for direct P2P streaming.'
+    );
+    return;
+  }
+
+  const now = Date.now();
+  const messageId = `msg_${bytesToHex(randomBytes(6))}`;
+  const mimeType = file.type || 'application/octet-stream';
+
+  // Limitless constant-memory streaming path for large online 1-to-1 files (> 15 MB)
+  if (isLargeFile && lookup?.online) {
+    const fileId = `file_${bytesToHex(randomBytes(8))}`;
+    const roomCode = `S${bytesToHex(randomBytes(5)).toUpperCase()}`;
+    const totalChunks = Math.ceil(file.size / STREAM_CHUNK_BYTES);
+    const mat = await generateStreamEncryptionMaterial();
+    const useStun = typeof window !== 'undefined' && window.location.protocol === 'https:';
+
+    const offerSent = liveMessenger.sendFileOffer(chat.peerFriendCode, roomCode, {
+      mode: 'stream',
+      messageId,
+      fileId,
+      fileName: file.name,
+      mimeType,
+      sizeBytes: file.size,
+      totalChunks,
+      keyBase64: mat.keyBase64,
+      ivPrefixBase64: mat.ivPrefixBase64,
+      fromName: identity.displayName,
+      fromHandle: identity.handle,
+      fromAvatarColor: identity.avatarColor,
+      fromFriendCode: identity.friendCode,
+      timestamp: now,
+    });
+
+    if (!offerSent) {
+      throw new Error('Could not send P2P stream offer.');
+    }
+
+    showToast('info', `Streaming ${file.name} directly P2P...`);
+    await streamLargeFileOverWebRtc({
+      roomCode,
+      file,
+      key: mat.key,
+      ivPrefix: mat.ivPrefix,
+      usePublicStun: useStun,
+    });
+
+    const localMsg: ChatMessage = {
+      id: messageId,
+      chatId: chat.id,
+      sender: 'self',
+      content: '',
+      timestamp: now,
+      e2eEncrypted: true,
+      attachment: {
+        fileId,
+        fileName: file.name,
+        mimeType,
+        sizeBytes: file.size,
+        sha256: 'stream-aes-gcm',
+        transport: 'p2p',
+        savedToDisk: true,
+      },
+    };
+    const updatedChat: ChatThread = {
+      ...chat,
+      peerEncryptionPublicJwk: peerEncKey ?? chat.peerEncryptionPublicJwk,
+      lastMessagePreview: `📎 ${file.name}`,
+      updatedAt: now,
+    };
+    await session.saveMessage(localMsg, updatedChat);
+    const updatedChats = await session.listChats();
+    batch(() => {
+      setMessages((prev) => [...prev, localMsg]);
+      setChats(updatedChats);
+    });
+    showToast('success', `Streamed ${file.name} directly via P2P`);
+    await refreshStorageEstimate();
+    return;
+  }
+
+  const plainBytes = new Uint8Array(await file.arrayBuffer());
+  const encrypted = await encryptFileBytes(plainBytes);
+
   let transport: 'p2p' | 'encrypted-drop' = 'encrypted-drop';
   let deliveredViaP2p = false;
 
@@ -1751,12 +1892,15 @@ export async function sendFileAttachmentAction(file: File) {
           typeof window !== 'undefined' && window.location.protocol === 'https:';
         await new Promise<void>((resolve, reject) => {
           let settled = false;
-          const timer = setTimeout(() => {
-            if (!settled) {
-              settled = true;
-              reject(new Error('P2P timeout'));
-            }
-          }, 8000);
+          const timer = setTimeout(
+            () => {
+              if (!settled) {
+                settled = true;
+                reject(new Error('P2P timeout'));
+              }
+            },
+            isLargeFile ? 120_000 : 8_000
+          );
 
           void startSignaledSenderSession({
             pairingCode: roomCode,
@@ -1792,9 +1936,16 @@ export async function sendFileAttachmentAction(file: File) {
     }
   }
 
-  // Step 2: Fallback to blind encrypted temporary drop if offline or P2P failed
+  // Step 2: Fallback to blind encrypted temporary drop if offline or P2P failed (≤ 15 MB only)
   let remoteAttachment: ChatAttachment | undefined;
   if (!deliveredViaP2p) {
+    if (isLargeFile) {
+      showToast(
+        'error',
+        'Direct P2P transfer failed. Files over 15 MB cannot be queued offline.'
+      );
+      return;
+    }
     const dropId = `drop_${bytesToHex(randomBytes(10))}`;
     const authTimestamp = Date.now();
     const authSignature = await signBlobUpload(
@@ -1848,7 +1999,8 @@ export async function sendFileAttachmentAction(file: File) {
       sizeBytes: file.size,
       sha256: encrypted.sha256,
       transport,
-      dataBase64: bytesToBase64(plainBytes),
+      dataBase64: isLargeFile ? undefined : bytesToBase64(plainBytes),
+      savedToDisk: isLargeFile ? true : undefined,
     },
   };
 

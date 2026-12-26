@@ -101,6 +101,9 @@ export class LiveMessenger {
   private disposed = false;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectAttempt = 0;
+  private isRegistered = false;
+  private pendingOutbound: Array<{ toCode: string; packet: LiveChatPacket }> = [];
+  private wakeHandler: (() => void) | null = null;
 
   constructor(
     onMessage: (packet: LiveChatPacket) => void,
@@ -187,13 +190,45 @@ export class LiveMessenger {
     if (typeof WebSocket !== 'undefined') {
       void this.connectRelay(this.activeFriendCode);
     }
+
+    if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+      this.wakeHandler = () => {
+        if (this.disposed || !this.activeFriendCode) return;
+        if (document.visibilityState === 'visible') {
+          if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+            if (this.reconnectTimer) {
+              clearTimeout(this.reconnectTimer);
+              this.reconnectTimer = null;
+            }
+            this.reconnectAttempt = 0;
+            void this.connectRelay(this.activeFriendCode);
+          } else {
+            try {
+              this.ws.send(JSON.stringify({ type: 'ping' }));
+            } catch {
+              this.scheduleReconnect(this.activeFriendCode);
+            }
+          }
+        }
+      };
+      document.addEventListener('visibilitychange', this.wakeHandler);
+      window.addEventListener('online', this.wakeHandler);
+    }
   }
 
   public stop() {
     this.disposed = true;
+    this.isRegistered = false;
+    this.pendingOutbound = [];
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
+    }
+
+    if (this.wakeHandler && typeof window !== 'undefined' && typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this.wakeHandler);
+      window.removeEventListener('online', this.wakeHandler);
+      this.wakeHandler = null;
     }
 
     // Resolve any pending key lookups cleanly
@@ -288,7 +323,7 @@ export class LiveMessenger {
       }
     }
 
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN && this.isRegistered) {
       try {
         this.ws.send(
           JSON.stringify({
@@ -298,7 +333,33 @@ export class LiveMessenger {
           })
         );
       } catch {
-        // ignore
+        this.pendingOutbound.push({ toCode: normalizedTarget, packet: outgoing });
+      }
+    } else {
+      // Buffer outgoing packet so it sends automatically once WS connects & authenticates
+      if (this.pendingOutbound.length < 200) {
+        this.pendingOutbound.push({ toCode: normalizedTarget, packet: outgoing });
+      }
+      if (!this.disposed && this.activeFriendCode) {
+        this.scheduleReconnect(this.activeFriendCode);
+      }
+    }
+  }
+
+  private flushPendingOutbound() {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.isRegistered) return;
+    const queue = this.pendingOutbound.splice(0);
+    for (const item of queue) {
+      try {
+        this.ws.send(
+          JSON.stringify({
+            type: 'chat-send',
+            toCode: item.toCode,
+            packet: item.packet,
+          })
+        );
+      } catch {
+        this.pendingOutbound.push(item);
       }
     }
   }
@@ -438,6 +499,9 @@ export class LiveMessenger {
           }
 
           if (data.type === 'chat-registered') {
+            this.isRegistered = true;
+            // Flush any messages composed while connecting or reconnecting
+            this.flushPendingOutbound();
             // Immediately request sync snapshot from any other open device running this same account
             this.sendSelfSync('sync-request');
             return;
@@ -481,6 +545,7 @@ export class LiveMessenger {
       ws.onclose = () => {
         if (this.ws === ws) {
           this.ws = null;
+          this.isRegistered = false;
           this.scheduleReconnect(friendCode);
         }
       };

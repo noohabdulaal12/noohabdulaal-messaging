@@ -524,8 +524,26 @@ export function startSignalingServer(port: number = PORT) {
 
       if (msg.type === 'chat-send') {
         const targetCode = normalizePairingCode(msg.toCode || '');
-        const recipients = chatSocketsByCode.get(targetCode);
+        if (!targetCode) return;
+
+        const pkt = msg.packet as { messageId?: unknown } | undefined;
+        const messageId =
+          typeof pkt?.messageId === 'string' && pkt.messageId.trim()
+            ? pkt.messageId.trim()
+            : crypto.randomUUID();
+
+        // Always persist in offline queue until recipient sends `chat-ack`
+        const existing = offlineQueueByCode.get(targetCode) ?? [];
+        if (!existing.some((q) => q.id === messageId)) {
+          existing.push({ id: messageId, packet: msg.packet, createdAt: Date.now() });
+          while (existing.length > MAX_QUEUED_PER_CODE) {
+            existing.shift();
+          }
+          offlineQueueByCode.set(targetCode, existing);
+        }
+
         let delivered = 0;
+        const recipients = chatSocketsByCode.get(targetCode);
         if (recipients) {
           for (const target of recipients) {
             if (target !== ws && target.readyState === WebSocket.OPEN) {
@@ -534,20 +552,7 @@ export function startSignalingServer(port: number = PORT) {
             }
           }
         }
-        if (delivered === 0 && targetCode) {
-          const pkt = msg.packet as { messageId?: unknown } | undefined;
-          const messageId =
-            typeof pkt?.messageId === 'string' && pkt.messageId.trim()
-              ? pkt.messageId.trim()
-              : crypto.randomUUID();
-          const existing = offlineQueueByCode.get(targetCode) ?? [];
-          if (!existing.some((q) => q.id === messageId)) {
-            existing.push({ id: messageId, packet: msg.packet, createdAt: Date.now() });
-            while (existing.length > MAX_QUEUED_PER_CODE) {
-              existing.shift();
-            }
-            offlineQueueByCode.set(targetCode, existing);
-          }
+        if (delivered === 0) {
           sendJson(ws, { type: 'chat-queued', messageId, toCode: targetCode });
         }
         return;

@@ -20,10 +20,37 @@ import {
   toastBanner,
 } from './state/appStore';
 
+function getInitialTheme(): 'dark' | 'light' {
+  if (typeof localStorage !== 'undefined') {
+    const saved = localStorage.getItem('messaging_theme');
+    if (saved === 'light' || saved === 'dark') return saved;
+  }
+  if (
+    typeof window !== 'undefined' &&
+    window.matchMedia?.('(prefers-color-scheme: light)').matches
+  ) {
+    return 'light';
+  }
+  return 'dark';
+}
+
 export function App() {
   const [sidebarOpen, setSidebarOpen] = createSignal(false);
+  const [theme, setTheme] = createSignal<'dark' | 'light'>(getInitialTheme());
+
+  const toggleTheme = () => {
+    const next = theme() === 'dark' ? 'light' : 'dark';
+    setTheme(next);
+    document.documentElement.setAttribute('data-theme', next);
+    try {
+      localStorage.setItem('messaging_theme', next);
+    } catch {
+      // ignore
+    }
+  };
 
   onMount(() => {
+    document.documentElement.setAttribute('data-theme', theme());
     void initializeApp();
   });
 
@@ -108,6 +135,16 @@ export function App() {
                 Settings
               </button>
             </nav>
+
+            <button
+              type="button"
+              class="btn btn-ghost btn-sm btn-theme"
+              onClick={toggleTheme}
+              title={theme() === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
+              aria-label="Toggle color theme"
+            >
+              {theme() === 'dark' ? '☀' : '☾'}
+            </button>
 
             <Show
               when={

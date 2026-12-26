@@ -442,6 +442,55 @@ describe('Messaging (messaging.noohabdulaal.com) Core Suite', () => {
       bobDevice2.close();
       verifyWs.close();
 
+      // Regression: same messageId sent to TWO offline group members must queue independently for both
+      const carolId = await generateAccountIdentity();
+      const daveId = await generateAccountIdentity();
+      senderWs.send(
+        JSON.stringify({
+          type: 'chat-send',
+          toCode: carolId.friendCode,
+          packet: { messageId: 'grp-shared-1', content: 'hello group' },
+        })
+      );
+      senderWs.send(
+        JSON.stringify({
+          type: 'chat-send',
+          toCode: daveId.friendCode,
+          packet: { messageId: 'grp-shared-1', content: 'hello group' },
+        })
+      );
+      await new Promise((r) => setTimeout(r, 60));
+
+      const carolWs = new WebSocket(url);
+      await new Promise<void>((res) => carolWs.once('open', () => res()));
+      const carolMsgs: Array<Record<string, unknown>> = [];
+      carolWs.on('message', (d) => carolMsgs.push(JSON.parse(d.toString())));
+      await authClient(carolWs, carolMsgs, carolId);
+      expect(
+        carolMsgs.some(
+          (m) =>
+            m.type === 'chat-message' &&
+            (m.packet as { messageId?: string })?.messageId === 'grp-shared-1'
+        )
+      ).toBe(true);
+      carolWs.send(JSON.stringify({ type: 'chat-ack', messageId: 'grp-shared-1' }));
+      carolWs.close();
+
+      const daveWs = new WebSocket(url);
+      await new Promise<void>((res) => daveWs.once('open', () => res()));
+      const daveMsgs: Array<Record<string, unknown>> = [];
+      daveWs.on('message', (d) => daveMsgs.push(JSON.parse(d.toString())));
+      await authClient(daveWs, daveMsgs, daveId);
+      expect(
+        daveMsgs.some(
+          (m) =>
+            m.type === 'chat-message' &&
+            (m.packet as { messageId?: string })?.messageId === 'grp-shared-1'
+        )
+      ).toBe(true);
+      daveWs.send(JSON.stringify({ type: 'chat-ack', messageId: 'grp-shared-1' }));
+      daveWs.close();
+
       hostWs.close();
       senderWs.close();
     } finally {

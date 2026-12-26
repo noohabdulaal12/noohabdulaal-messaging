@@ -266,10 +266,11 @@ export class RelayRoom implements DurableObject {
     if (this.schemaReady) return;
     this.ctx.storage.sql.exec(`
       CREATE TABLE IF NOT EXISTS offline_messages (
-        id TEXT PRIMARY KEY,
+        id TEXT NOT NULL,
         to_code TEXT NOT NULL,
         packet_json TEXT NOT NULL,
-        created_at INTEGER NOT NULL
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (id, to_code)
       );
       CREATE INDEX IF NOT EXISTS idx_offline_to_code
         ON offline_messages (to_code, created_at);
@@ -288,6 +289,33 @@ export class RelayRoom implements DurableObject {
         created_at INTEGER NOT NULL
       );
     `);
+
+    // Migrate legacy table where `id` alone was PRIMARY KEY (which dropped group offline copies)
+    try {
+      const cols = this.ctx.storage.sql
+        .exec<{ name: string; pk: number }>(`PRAGMA table_info(offline_messages)`)
+        .toArray();
+      const pkCols = cols.filter((c) => c.pk > 0).map((c) => c.name);
+      if (pkCols.length === 1 && pkCols[0] === 'id') {
+        this.ctx.storage.sql.exec(`
+          CREATE TABLE offline_messages_v2 (
+            id TEXT NOT NULL,
+            to_code TEXT NOT NULL,
+            packet_json TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            PRIMARY KEY (id, to_code)
+          );
+          INSERT OR IGNORE INTO offline_messages_v2 (id, to_code, packet_json, created_at)
+            SELECT id, to_code, packet_json, created_at FROM offline_messages;
+          DROP TABLE offline_messages;
+          ALTER TABLE offline_messages_v2 RENAME TO offline_messages;
+          CREATE INDEX IF NOT EXISTS idx_offline_to_code
+            ON offline_messages (to_code, created_at);
+        `);
+      }
+    } catch {
+      // Ignore migration errors on fresh databases
+    }
     this.schemaReady = true;
   }
 
@@ -368,12 +396,13 @@ export class RelayRoom implements DurableObject {
     if (currentCount >= MAX_QUEUED_PER_CODE) {
       const toDelete = currentCount - MAX_QUEUED_PER_CODE + 1;
       this.ctx.storage.sql.exec(
-        `DELETE FROM offline_messages WHERE id IN (
-          SELECT id FROM offline_messages
-          WHERE to_code = ?
-          ORDER BY created_at ASC
-          LIMIT ?
-        )`,
+        `DELETE FROM offline_messages
+         WHERE rowid IN (
+           SELECT rowid FROM offline_messages
+           WHERE to_code = ?
+           ORDER BY created_at ASC
+           LIMIT ?
+         )`,
         toCode,
         toDelete
       );
@@ -736,18 +765,21 @@ export class RelayRoom implements DurableObject {
           ? pkt.messageId.trim()
           : crypto.randomUUID();
 
-      let deliveredCount = 0;
+      // Always store in offline_messages FIRST until recipient explicitly sends `chat-ack`.
+      // This prevents message loss when a peer has a stale/zombie half-open WebSocket (common on mobile).
+      this.queueOfflineMessage(toCode, messageId, msg.packet);
+
+      let pushedLive = false;
       for (const target of this.ctx.getWebSockets()) {
         if (target === ws) continue;
         const tm = this.getMeta(target);
         if (tm.chatCode === toCode) {
           safeSend(target, { type: 'chat-message', packet: msg.packet });
-          deliveredCount++;
+          pushedLive = true;
         }
       }
 
-      if (deliveredCount === 0) {
-        this.queueOfflineMessage(toCode, messageId, msg.packet);
+      if (!pushedLive) {
         safeSend(ws, { type: 'chat-queued', messageId, toCode });
       }
       return;

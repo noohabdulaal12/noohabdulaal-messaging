@@ -95,7 +95,7 @@ export class LiveMessenger {
   private readonly sessionId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
   private seenIds = new Set<string>();
   private pendingLookups = new Map<string, Array<(keys: PeerPublicKeys | null) => void>>();
-  private onMessage: (packet: LiveChatPacket) => void;
+  private onMessage: (packet: LiveChatPacket) => void | Promise<void>;
   private onFileOffer?: (offer: IncomingFileOffer) => void;
   private onSelfSync?: (env: SelfSyncEnvelope) => void;
   private disposed = false;
@@ -106,7 +106,7 @@ export class LiveMessenger {
   private wakeHandler: (() => void) | null = null;
 
   constructor(
-    onMessage: (packet: LiveChatPacket) => void,
+    onMessage: (packet: LiveChatPacket) => void | Promise<void>,
     onFileOffer?: (offer: IncomingFileOffer) => void,
     onSelfSync?: (env: SelfSyncEnvelope) => void
   ) {
@@ -514,15 +514,16 @@ export class LiveMessenger {
 
           if (data.type === 'chat-message' && data.packet) {
             const pkt = data.packet as { messageId?: unknown };
-            this.handleIncoming(data.packet);
-            if (
-              typeof pkt.messageId === 'string' &&
-              ws.readyState === WebSocket.OPEN
-            ) {
-              ws.send(
-                JSON.stringify({ type: 'chat-ack', messageId: pkt.messageId })
-              );
-            }
+            void Promise.resolve(this.handleIncoming(data.packet)).finally(() => {
+              if (
+                typeof pkt.messageId === 'string' &&
+                ws.readyState === WebSocket.OPEN
+              ) {
+                ws.send(
+                  JSON.stringify({ type: 'chat-ack', messageId: pkt.messageId })
+                );
+              }
+            });
           }
         } catch {
           // ignore malformed frames
@@ -576,7 +577,7 @@ export class LiveMessenger {
     this.onSelfSync?.(env as SelfSyncEnvelope);
   }
 
-  private handleIncoming(raw: unknown) {
+  private async handleIncoming(raw: unknown): Promise<void> {
     if (!this.activeFriendCode || typeof raw !== 'object' || raw === null) return;
     const maybeSync = raw as { type?: string };
     if (maybeSync.type === 'self-sync') {
@@ -624,6 +625,6 @@ export class LiveMessenger {
     }
     this.recordSeen(pkt.messageId);
 
-    this.onMessage(pkt as LiveChatPacket);
+    await this.onMessage(pkt as LiveChatPacket);
   }
 }

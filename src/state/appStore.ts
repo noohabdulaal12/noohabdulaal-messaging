@@ -102,9 +102,17 @@ export interface CreateAccountInput {
 
 // Module-scoped non-reactive active IndexedDB connection handle & live messenger
 let activeDbSession: ProfileDbSession | null = null;
+// Serializes incoming live/offline packets so group-invite ALWAYS commits before queued group-messages
+let incomingPacketQueue: Promise<void> = Promise.resolve();
 const liveMessenger = new LiveMessenger(
   (packet) => {
-    void handleIncomingLiveMessage(packet);
+    const next = incomingPacketQueue
+      .then(() => handleIncomingLiveMessage(packet))
+      .catch(() => {
+        // Keep queue alive on individual packet errors
+      });
+    incomingPacketQueue = next;
+    return next;
   },
   (offer) => {
     void handleIncomingFileOffer(offer);
@@ -684,6 +692,23 @@ async function sendGroupUpdateToMembers(
       signature: sig,
     });
   }
+}
+
+export async function resyncGroupAction(groupId: string) {
+  const identity = activeIdentity();
+  if (!identity) return;
+  const groupChat = chats().find((c) => c.id === groupId || c.groupId === groupId);
+  if (!groupChat || !groupChat.isGroup || !groupChat.groupKeyBase64) return;
+  await sendGroupUpdateToMembers(
+    identity,
+    groupChat,
+    groupChat.groupMembers ?? [],
+    groupChat.groupKeyBase64,
+    groupChat.groupMembers ?? [],
+    groupChat.groupAdmins ?? [normalizeFriendCode(identity.friendCode)],
+    Date.now()
+  );
+  showToast('success', `Re-sent group info to ${(groupChat.groupMembers?.length ?? 1) - 1} member(s)`);
 }
 
 export async function addGroupMemberAction(groupId: string, rawCode: string) {
@@ -1446,10 +1471,35 @@ async function handleIncomingLiveMessage(packet: LiveChatPacket) {
     );
     if (!validSig) return;
 
-    const existing = chats().find(
+    const allChatsForUpdate = await session.listChats();
+    const existing = allChatsForUpdate.find(
       (c) => c.isGroup && (c.groupId === updGroupId || c.id === updGroupId)
     );
-    if (!existing) return;
+    if (!existing) {
+      // Auto-create the group locally if this member missed the original group-invite
+      if (!updGroupKey || !updGroupName) return;
+      const palette = ['#6366f1', '#10b981', '#3b82f6', '#f59e0b', '#ec4899', '#14b8a6'];
+      const color = palette[Math.floor(Math.random() * palette.length)];
+      const createdGroup: ChatThread = {
+        id: updGroupId,
+        isGroup: true,
+        groupId: updGroupId,
+        groupKeyBase64: updGroupKey,
+        groupMembers: updMembers ?? [],
+        groupAdmins: updAdmins ?? [normalizeFriendCode(packet.fromFriendCode)],
+        peerName: updGroupName,
+        peerHandle: `${(updMembers?.length ?? 1)} members`,
+        peerFriendCode: updGroupId,
+        avatarColor: color,
+        lastMessagePreview: `Group updated by ${packet.fromName || packet.fromFriendCode}`,
+        createdAt: packet.timestamp,
+        updatedAt: packet.timestamp,
+      };
+      await session.saveChat(createdGroup);
+      setChats(await session.listChats());
+      showToast('info', `Added to group "${updGroupName}"`);
+      return;
+    }
 
     const updatedGroup: ChatThread = {
       ...existing,
@@ -1528,7 +1578,10 @@ async function handleIncomingLiveMessage(packet: LiveChatPacket) {
 
     if (!inviteGroupId || !inviteGroupKey || !inviteGroupName) return;
 
-    const existing = chats().find((c) => c.groupId === inviteGroupId || c.id === inviteGroupId);
+    const allChatsForInvite = await session.listChats();
+    const existing = allChatsForInvite.find(
+      (c) => c.groupId === inviteGroupId || c.id === inviteGroupId
+    );
     if (!existing) {
       const palette = ['#6366f1', '#10b981', '#3b82f6', '#f59e0b', '#ec4899', '#14b8a6'];
       const color = palette[Math.floor(Math.random() * palette.length)];
@@ -1557,7 +1610,9 @@ async function handleIncomingLiveMessage(packet: LiveChatPacket) {
 
   // --- Handle Group Message ---
   if (packet.type === 'group-message' && packet.groupId) {
-    const groupThread = chats().find(
+    // Always read directly from IndexedDB so queued group-messages see a just-saved group-invite
+    const allChatsForMsg = await session.listChats();
+    const groupThread = allChatsForMsg.find(
       (c) => c.isGroup && (c.groupId === packet.groupId || c.id === packet.groupId)
     );
     if (!groupThread || !groupThread.groupKeyBase64) return;

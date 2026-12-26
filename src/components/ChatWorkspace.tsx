@@ -12,6 +12,7 @@ import {
   leaveGroupAction,
   messages,
   removeGroupMemberAction,
+  resyncGroupAction,
   seedSampleChatsAction,
   selectChatThread,
   selectedChat,
@@ -545,6 +546,15 @@ export function ChatWorkspace() {
                         disabled={groupBusy() || !addMemberCode().trim()}
                       >
                         Add
+                      </button>
+                      <button
+                        type="button"
+                        class="btn btn-secondary btn-xs"
+                        disabled={groupBusy()}
+                        onClick={() => void resyncGroupAction(chat().id)}
+                        title="Re-send group key and member list to everyone"
+                      >
+                        Resync
                       </button>
                     </form>
                   </Show>

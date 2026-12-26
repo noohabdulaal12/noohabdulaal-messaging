@@ -46,6 +46,11 @@ export function getCandidateSignalingUrls(customUrl?: string): string[] {
   const host = window.location.host;
   const hostname = window.location.hostname || 'localhost';
 
+  // Production fallback for messaging.noohabdulaal.com if VITE_SIGNALING_URL wasn't set at build time
+  if (hostname === 'messaging.noohabdulaal.com') {
+    return ['wss://messaging-relay.noohabdulaal.com'];
+  }
+
   const urls = [`${wsProto}//${host}/ws-signaling`];
   if (wsProto === 'ws:') {
     urls.push(`ws://${hostname}:8787`);
@@ -74,6 +79,13 @@ export function getBlobEndpointUrl(dropId: string): string {
     } catch {
       // fall through to same-origin
     }
+  }
+
+  if (
+    typeof window !== 'undefined' &&
+    window.location.hostname === 'messaging.noohabdulaal.com'
+  ) {
+    return `https://messaging-relay.noohabdulaal.com/blob/${dropId}`;
   }
 
   return `/blob/${dropId}`;

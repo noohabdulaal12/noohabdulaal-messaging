@@ -101,6 +101,77 @@ export function normalizeFriendCode(raw: string): string {
 }
 
 /**
+ * One-shot unauthenticated lookup against the relay to check if a friend code
+ * is already taken or permanently retired (used during new account onboarding).
+ */
+export async function probeFriendCodeOnRelay(
+  rawCode: string,
+  timeoutMs = 3500
+): Promise<PeerPublicKeys | null> {
+  const code = normalizeFriendCode(rawCode);
+  if (!code || typeof WebSocket === 'undefined') return null;
+
+  const candidates = getCandidateSignalingUrls();
+  for (const url of candidates) {
+    const result = await new Promise<PeerPublicKeys | null>((resolve) => {
+      let settled = false;
+      let ws: WebSocket;
+      try {
+        ws = new WebSocket(url);
+      } catch {
+        resolve(null);
+        return;
+      }
+
+      const finish = (val: PeerPublicKeys | null) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        try {
+          ws.close();
+        } catch {
+          // ignore
+        }
+        resolve(val);
+      };
+
+      const timer = setTimeout(() => finish(null), timeoutMs);
+
+      ws.onopen = () => {
+        try {
+          ws.send(JSON.stringify({ type: 'chat-lookup', code }));
+        } catch {
+          finish(null);
+        }
+      };
+
+      ws.onmessage = (ev) => {
+        try {
+          const data = JSON.parse(String(ev.data)) as Record<string, unknown>;
+          if (data.type === 'chat-peer-key' && normalizeFriendCode(String(data.code ?? '')) === code) {
+            finish({
+              code,
+              online: Boolean(data.online),
+              retired: Boolean(data.retired),
+              signingPublicJwk: (data.signingPublicJwk as JsonWebKey | null) ?? null,
+              encryptionPublicJwk: (data.encryptionPublicJwk as JsonWebKey | null) ?? null,
+            });
+          }
+        } catch {
+          // ignore
+        }
+      };
+
+      ws.onerror = () => finish(null);
+      ws.onclose = () => finish(null);
+    });
+
+    if (result) return result;
+  }
+  return null;
+}
+
+/**
  * Reliable live & offline E2E messenger:
  *  1. Same-origin tab-to-tab via BroadcastChannel.
  *  2. Cross-device via WebSocket relay with ECDSA challenge-response auth.
@@ -663,6 +734,9 @@ export class LiveMessenger {
           }
 
           if (data.type === 'error') {
+            if (!this.isRegistered) {
+              this.setStatus('offline');
+            }
             this.onRelayError?.(String(data.message ?? 'Relay error'));
             return;
           }

@@ -31,6 +31,7 @@ import {
 import {
   LiveMessenger,
   normalizeFriendCode,
+  probeFriendCodeOnRelay,
   type IncomingFileOffer,
   type LiveChatPacket,
   type RelayConnectionStatus,
@@ -727,6 +728,40 @@ export async function createNewLocalAccount(input: CreateAccountInput) {
   const displayName = input.displayName.trim();
   if (!displayName) {
     throw new Error('Display name is required.');
+  }
+
+  // If the user specified a custom friend code, verify it isn't already taken or retired
+  // BEFORE closing the current session or creating the local account.
+  const customRaw = input.customFriendCode?.trim() ?? '';
+  if (customRaw.length > 0) {
+    const cleanedCustom = customRaw.toUpperCase().replace(/[^A-Z0-9-]/g, '').slice(0, 20);
+    const customNorm = normalizeFriendCode(cleanedCustom);
+    if (customNorm.length < 3) {
+      throw new Error('Custom friend code must be at least 3 letters or numbers.');
+    }
+
+    const existingLocal = accounts().some(
+      (a) => normalizeFriendCode(a.friendCode) === customNorm
+    );
+    if (existingLocal) {
+      throw new Error('Another account on this device already uses that friend code.');
+    }
+
+    const relayStatusCheck =
+      relayStatus() === 'connected'
+        ? await liveMessenger.lookupPeerKeys(cleanedCustom)
+        : await probeFriendCodeOnRelay(cleanedCustom);
+
+    if (relayStatusCheck?.retired) {
+      throw new Error(
+        'That friend code was permanently retired. Choose another code or leave it blank to auto-generate one.'
+      );
+    }
+    if (relayStatusCheck?.signingPublicJwk) {
+      throw new Error(
+        'That friend code is already taken. Choose another code or leave it blank to auto-generate one.'
+      );
+    }
   }
 
   // Close current profile DB before creating & mounting the new isolated account

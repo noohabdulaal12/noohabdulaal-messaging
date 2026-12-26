@@ -1,0 +1,29 @@
+name = "noohabdulaal-messaging-relay"
+main = "src/index.ts"
+compatibility_date = "2025-01-01"
+
+# Attach this Worker to your subdomain on Cloudflare:
+# Option A (recommended): dedicated relay subdomain
+routes = [
+  { pattern = "relay.messaging.noohabdulaal.com", custom_domain = true }
+]
+
+# Option B (same-origin route instead of subdomain):
+# routes = [
+#   { pattern = "messaging.noohabdulaal.com/ws-signaling*", zone_name = "noohabdulaal.com" }
+# ]
+
+[durable_objects]
+bindings = [
+  { name = "RELAY_ROOM", class_name = "RelayRoom" }
+]
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["RelayRoom"]
+
+# Optional: uncomment to store blind encrypted offline file drops up to 15 MB in Cloudflare R2
+# (without R2, the Worker automatically stores small drops up to ~1.5 MB in Durable Object SQLite).
+# [[r2_buckets]]
+# binding = "MEDIA_BUCKET"
+# bucket_name = "noohabdulaal-messaging-media"

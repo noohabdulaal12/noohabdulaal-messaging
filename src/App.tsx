@@ -1,0 +1,205 @@
+import { Match, onMount, Show, Switch } from 'solid-js';
+import { AccountSidebar } from './components/AccountSidebar';
+import { BackupRestorePanel } from './components/BackupRestorePanel';
+import { ChatWorkspace } from './components/ChatWorkspace';
+import { DeviceTransferPanel } from './components/DeviceTransferPanel';
+import { OnboardingModal } from './components/OnboardingModal';
+import { SecurityIsolationPanel } from './components/SecurityIsolationPanel';
+import { UnlockScreen } from './components/UnlockScreen';
+import {
+  activeIdentity,
+  activeRegistryEntry,
+  activeTab,
+  dismissToast,
+  initializeApp,
+  lockCurrentAccount,
+  pendingUnlockAccount,
+  setActiveTab,
+  setShowOnboardingModal,
+  showToast,
+  toastBanner,
+} from './state/appStore';
+
+export function App() {
+  onMount(() => {
+    void initializeApp();
+  });
+
+  const copyCode = async () => {
+    const id = activeIdentity();
+    if (!id) return;
+    try {
+      await navigator.clipboard.writeText(id.friendCode);
+      showToast('success', `Copied #${id.friendCode}`);
+    } catch {
+      showToast('info', `Friend code: #${id.friendCode}`);
+    }
+  };
+
+  return (
+    <div class="app-shell">
+      <AccountSidebar />
+
+      <main class="workspace">
+        <header class="topbar">
+          <div class="topbar-left">
+            <Show
+              when={activeIdentity()}
+              fallback={<span class="muted">Messaging</span>}
+            >
+              {(identity) => (
+                <div class="topbar-identity">
+                  <strong>{identity().displayName}</strong>
+                  <button
+                    type="button"
+                    class="code-chip"
+                    onClick={() => void copyCode()}
+                    title="Copy friend code"
+                  >
+                    #{identity().friendCode}
+                  </button>
+                </div>
+              )}
+            </Show>
+          </div>
+
+          <div class="topbar-right">
+            <nav class="nav-tabs">
+              <button
+                type="button"
+                class="nav-tab"
+                classList={{ active: activeTab() === 'chats' }}
+                onClick={() => setActiveTab('chats')}
+              >
+                Chats
+              </button>
+              <button
+                type="button"
+                class="nav-tab"
+                classList={{ active: activeTab() === 'backup' }}
+                onClick={() => setActiveTab('backup')}
+              >
+                Backup
+              </button>
+              <button
+                type="button"
+                class="nav-tab"
+                classList={{ active: activeTab() === 'transfer' }}
+                onClick={() => setActiveTab('transfer')}
+              >
+                Transfer
+              </button>
+              <button
+                type="button"
+                class="nav-tab"
+                classList={{ active: activeTab() === 'security' }}
+                onClick={() => setActiveTab('security')}
+              >
+                Settings
+              </button>
+            </nav>
+
+            <Show
+              when={
+                activeIdentity() &&
+                (activeRegistryEntry()?.hasPin || activeRegistryEntry()?.hasPasskey)
+              }
+            >
+              <button
+                type="button"
+                class="btn btn-ghost btn-sm"
+                onClick={() => void lockCurrentAccount()}
+              >
+                Lock
+              </button>
+            </Show>
+          </div>
+        </header>
+
+        <Show when={toastBanner()}>
+          {(toast) => (
+            <div
+              class="toast-banner"
+              classList={{
+                'toast-info': toast().kind === 'info',
+                'toast-success': toast().kind === 'success',
+                'toast-error': toast().kind === 'error',
+              }}
+            >
+              <span>{toast().text}</span>
+              <button type="button" class="btn-close" onClick={dismissToast}>
+                ✕
+              </button>
+            </div>
+          )}
+        </Show>
+
+        <div class="stage-body">
+          <Switch>
+            <Match when={activeTab() === 'backup'}>
+              <BackupRestorePanel />
+            </Match>
+
+            <Match when={activeTab() === 'transfer'}>
+              <DeviceTransferPanel />
+            </Match>
+
+            <Match when={activeTab() === 'security'}>
+              <SecurityIsolationPanel />
+            </Match>
+
+            <Match when={activeTab() === 'chats'}>
+              <Show
+                when={pendingUnlockAccount() && !activeIdentity()}
+                fallback={
+                  <Show
+                    when={activeIdentity()}
+                    fallback={
+                      <div class="center-stage">
+                        <div class="welcome-card">
+                          <h2>Messaging</h2>
+                          <p class="muted">
+                            Local-first messaging. No phone number, no email, no cloud.
+                          </p>
+                          <div class="welcome-actions">
+                            <button
+                              type="button"
+                              class="btn btn-primary"
+                              onClick={() => setShowOnboardingModal(true)}
+                            >
+                              Create account
+                            </button>
+                            <button
+                              type="button"
+                              class="btn btn-secondary"
+                              onClick={() => setActiveTab('backup')}
+                            >
+                              Restore backup
+                            </button>
+                            <button
+                              type="button"
+                              class="btn btn-ghost"
+                              onClick={() => setActiveTab('transfer')}
+                            >
+                              Receive from device
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    }
+                  >
+                    <ChatWorkspace />
+                  </Show>
+                }
+              >
+                <UnlockScreen account={pendingUnlockAccount()!} />
+              </Show>
+            </Match>
+          </Switch>
+        </div>
+      </main>
+
+      <OnboardingModal />
+    </div>
+  );
+}

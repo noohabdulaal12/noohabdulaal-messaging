@@ -1,0 +1,2313 @@
+import { batch, createMemo, createSignal } from 'solid-js';
+import { createStore } from 'solid-js/store';
+import {
+  createVaultKey,
+  decryptJsonWithVaultKey,
+  encryptJsonWithVaultKey,
+  importVaultKey,
+  unwrapVaultKeyWithPin,
+  wrapVaultKeyWithPin,
+} from '../crypto/cipher';
+import {
+  base64ToBytes,
+  bytesToBase64,
+  bytesToHex,
+  randomBytes,
+  toArrayBuffer,
+} from '../crypto/encoding';
+import { decryptFileBytes, encryptFileBytes } from '../crypto/fileCrypto';
+import {
+  derivePeerSharedKey,
+  generateAccountIdentity,
+  signBlobUpload,
+  signMessageContent,
+  verifyMessageSignature,
+} from '../crypto/keys';
+import {
+  LiveMessenger,
+  normalizeFriendCode,
+  type IncomingFileOffer,
+  type LiveChatPacket,
+  type SelfSyncEnvelope,
+} from '../transfer/liveMessaging';
+import {
+  startSignaledReceiverSession,
+  startSignaledSenderSession,
+} from '../transfer/peerTransfer';
+import { getBlobEndpointUrl } from '../transfer/signalingClient';
+import {
+  authenticateLocalPasskey,
+  isPlatformAuthenticatorAvailable,
+  isWebAuthnSupported,
+  registerLocalPasskey,
+} from '../crypto/webauthn';
+import {
+  exportSessionToEncryptedArchive,
+  restoreAccountFromEncryptedBytes,
+  type PreparedBackupArchive,
+  type RestoreAccountResult,
+} from '../storage/backupManager';
+import {
+  getStorageEstimate,
+  requestPersistentStorage,
+} from '../storage/persistence';
+import {
+  deleteIsolatedProfileDatabase,
+  getProfileDbName,
+  ProfileDbSession,
+} from '../storage/profileDb';
+import {
+  getLastActiveAccountId,
+  getRegisteredAccount,
+  listRegisteredAccounts,
+  removeRegisteredAccount,
+  setLastActiveAccountId,
+  upsertRegisteredAccount,
+} from '../storage/registryDb';
+import { seedSampleChatsForSession } from '../storage/seedData';
+import type {
+  AccountIdentityProfile,
+  AccountRegistryEntry,
+  ChatAttachment,
+  ChatMessage,
+  ChatThread,
+  GroupMember,
+  StoragePersistenceInfo,
+} from '../storage/types';
+
+export type WorkspaceTab = 'chats' | 'backup' | 'transfer' | 'security';
+
+export interface IsolationAuditEvent {
+  id: string;
+  timestamp: number;
+  action: string;
+  detail: string;
+}
+
+export interface CreateAccountInput {
+  displayName: string;
+  handle?: string;
+  customFriendCode?: string;
+  avatarColor: string;
+  pin?: string;
+  bindPasskey?: boolean;
+  seedSampleData?: boolean;
+}
+
+// Module-scoped non-reactive active IndexedDB connection handle & live messenger
+let activeDbSession: ProfileDbSession | null = null;
+const liveMessenger = new LiveMessenger(
+  (packet) => {
+    void handleIncomingLiveMessage(packet);
+  },
+  (offer) => {
+    void handleIncomingFileOffer(offer);
+  },
+  (syncEnv) => {
+    void handleIncomingSelfSync(syncEnv);
+  }
+);
+
+const [initialized, setInitialized] = createSignal(false);
+const [busy, setBusy] = createSignal(false);
+const [accounts, setAccounts] = createSignal<AccountRegistryEntry[]>([]);
+const [activeIdentity, setActiveIdentity] = createSignal<AccountIdentityProfile | null>(null);
+const [activeRegistryEntry, setActiveRegistryEntry] = createSignal<AccountRegistryEntry | null>(null);
+const [pendingUnlockAccount, setPendingUnlockAccount] = createSignal<AccountRegistryEntry | null>(null);
+
+const [activeDbName, setActiveDbName] = createSignal<string | null>(null);
+const [isVaultEncryptedAtRest, setIsVaultEncryptedAtRest] = createSignal(false);
+
+const [chats, setChats] = createSignal<ChatThread[]>([]);
+const [selectedChatId, setSelectedChatId] = createSignal<string | null>(null);
+const [messages, setMessages] = createSignal<ChatMessage[]>([]);
+
+const [activeTab, setActiveTab] = createSignal<WorkspaceTab>('chats');
+const [showOnboardingModal, setShowOnboardingModal] = createSignal(false);
+
+const [storageState, setStorageState] = createStore<StoragePersistenceInfo>({
+  supported: false,
+  persisted: false,
+  usageBytes: 0,
+  quotaBytes: 0,
+});
+
+const [webAuthnInfo, setWebAuthnInfo] = createStore({
+  supported: false,
+  platformAvailable: false,
+});
+
+const [auditLog, setAuditLog] = createSignal<IsolationAuditEvent[]>([]);
+const [toastBanner, setToastBanner] = createSignal<{
+  kind: 'info' | 'success' | 'error';
+  text: string;
+} | null>(null);
+
+let toastTimer: ReturnType<typeof setTimeout> | null = null;
+
+export function showToast(kind: 'info' | 'success' | 'error', text: string) {
+  if (toastTimer) clearTimeout(toastTimer);
+  setToastBanner({ kind, text });
+  toastTimer = setTimeout(() => setToastBanner(null), 5000);
+}
+
+export function dismissToast() {
+  if (toastTimer) clearTimeout(toastTimer);
+  setToastBanner(null);
+}
+
+function pushAuditEvent(action: string, detail: string) {
+  const evt: IsolationAuditEvent = {
+    id: bytesToHex(randomBytes(4)),
+    timestamp: Date.now(),
+    action,
+    detail,
+  };
+  setAuditLog((prev) => [evt, ...prev.slice(0, 39)]);
+}
+
+export const selectedChat = createMemo(() => {
+  const id = selectedChatId();
+  if (!id) return null;
+  return chats().find((c) => c.id === id) ?? null;
+});
+
+export function getActiveDbSession(): ProfileDbSession | null {
+  return activeDbSession;
+}
+
+/**
+ * Strictly closes the currently open IndexedDB connection, scrubs PIN vault keys in memory,
+ * and clears all SolidJS signals for the previous account.
+ */
+export function closeAndClearActiveAccount(reason = 'Account switch') {
+  liveMessenger.stop();
+  const closedDb = activeDbSession?.dbName ?? null;
+  if (activeDbSession) {
+    activeDbSession.close();
+    activeDbSession = null;
+  }
+
+  batch(() => {
+    setActiveIdentity(null);
+    setActiveRegistryEntry(null);
+    setActiveDbName(null);
+    setIsVaultEncryptedAtRest(false);
+    setChats([]);
+    setSelectedChatId(null);
+    setMessages([]);
+  });
+
+  if (closedDb) {
+    pushAuditEvent(
+      'CLOSED_IDB',
+      `${reason}: Closed ${closedDb} & scrubbed in-memory signals/keys.`
+    );
+  }
+}
+
+async function refreshStorageEstimate() {
+  const est = await getStorageEstimate();
+  setStorageState('usageBytes', est.usageBytes);
+  setStorageState('quotaBytes', est.quotaBytes);
+}
+
+async function refreshRegistryList() {
+  const list = await listRegisteredAccounts();
+  setAccounts(list);
+  return list;
+}
+
+async function mountUnlockedSession(
+  entry: AccountRegistryEntry,
+  session: ProfileDbSession
+) {
+  const identity = await session.getIdentity();
+  if (!identity) {
+    session.close();
+    throw new Error(`Isolated database ${session.dbName} is missing its identity record.`);
+  }
+
+  const loadedChats = await session.listChats();
+  const firstChatId = loadedChats[0]?.id ?? null;
+  const firstMessages = firstChatId
+    ? await session.listMessagesForChat(firstChatId, identity.signingPublicJwk)
+    : [];
+
+  const updatedEntry: AccountRegistryEntry = {
+    ...entry,
+    lastActiveAt: Date.now(),
+  };
+  await upsertRegisteredAccount(updatedEntry);
+  await setLastActiveAccountId(entry.accountId);
+  const allAccounts = await listRegisteredAccounts();
+
+  activeDbSession = session;
+
+  batch(() => {
+    setAccounts(allAccounts);
+    setPendingUnlockAccount(null);
+    setActiveRegistryEntry(updatedEntry);
+    setActiveIdentity(identity);
+    setActiveDbName(session.dbName);
+    setIsVaultEncryptedAtRest(session.isEncryptedAtRest());
+    setChats(loadedChats);
+    setSelectedChatId(firstChatId);
+    setMessages(firstMessages);
+  });
+
+  pushAuditEvent(
+    'MOUNTED_IDB',
+    `Opened ${session.dbName} (${session.isEncryptedAtRest() ? 'AES-256-GCM PIN Vault' : 'Isolated Profile DB'})`
+  );
+  liveMessenger.start(identity);
+  // Immediately ask any other open tab running the same account to sync via BroadcastChannel
+  liveMessenger.sendSelfSync('sync-request');
+  await refreshStorageEstimate();
+}
+
+export async function initializeApp() {
+  if (initialized()) return;
+  setBusy(true);
+  try {
+    // 1. Request persistent browser storage via navigator.storage.persist()
+    const persistResult = await requestPersistentStorage();
+    setStorageState(persistResult);
+    pushAuditEvent(
+      'STORAGE_PERSIST',
+      persistResult.persisted
+        ? 'Persistent browser storage granted via navigator.storage.persist().'
+        : 'Browser storage operating in best-effort mode.'
+    );
+
+    // 2. Detect WebAuthn / Passkey hardware support
+    const supported = isWebAuthnSupported();
+    const platformAvailable = supported
+      ? await isPlatformAuthenticatorAvailable()
+      : false;
+    setWebAuthnInfo({ supported, platformAvailable });
+
+    // 3. Load lightweight account registry
+    const registered = await refreshRegistryList();
+
+    // Check URL query parameter for ?pair=CODE shortcut
+    if (typeof window !== 'undefined') {
+      const params = new URLSearchParams(window.location.search);
+      if (params.get('pair')) {
+        setActiveTab('transfer');
+      }
+    }
+
+    if (registered.length === 0) {
+      setShowOnboardingModal(true);
+    } else {
+      const lastId = await getLastActiveAccountId();
+      const target =
+        registered.find((a) => a.accountId === lastId) ?? registered[0];
+      await selectOrPromptAccount(target.accountId);
+    }
+  } finally {
+    setInitialized(true);
+    setBusy(false);
+  }
+}
+
+export async function retryPersistentStorageRequest() {
+  const res = await requestPersistentStorage();
+  setStorageState(res);
+  showToast(
+    res.persisted ? 'success' : 'info',
+    res.persisted
+      ? 'Persistent browser storage is active.'
+      : 'Browser kept best-effort storage policy (common on non-bookmarked localhost origins).'
+  );
+}
+
+export async function selectOrPromptAccount(accountId: string) {
+  if (activeIdentity()?.accountId === accountId && activeDbSession?.isOpen()) {
+    return;
+  }
+
+  // Always close active DB connection and wipe signals before mounting/prompting next account
+  closeAndClearActiveAccount('Profile switch requested');
+
+  const entry = await getRegisteredAccount(accountId);
+  if (!entry) {
+    showToast('error', 'Account entry not found in local registry.');
+    return;
+  }
+
+  if (entry.hasPin || entry.hasPasskey) {
+    setPendingUnlockAccount(entry);
+    pushAuditEvent(
+      'AUTH_REQUIRED',
+      `Account ${entry.handle} (${getProfileDbName(entry.accountId)}) is locked (${[
+        entry.hasPin ? 'PIN' : '',
+        entry.hasPasskey ? 'Passkey' : '',
+      ]
+        .filter(Boolean)
+        .join(' + ')}).`
+    );
+    return;
+  }
+
+  const session = await ProfileDbSession.open(entry.accountId, null);
+  await mountUnlockedSession(entry, session);
+}
+
+export async function lockCurrentAccount() {
+  const current = activeRegistryEntry();
+  closeAndClearActiveAccount('Manual lock');
+  await setLastActiveAccountId(null);
+  if (current) {
+    setPendingUnlockAccount(current);
+  }
+  showToast('info', 'Account locked and IndexedDB connection closed.');
+}
+
+export async function unlockPendingAccountAction(pinInput: string) {
+  const entry = pendingUnlockAccount();
+  if (!entry) return;
+
+  if (entry.hasPasskey && entry.passkeyBinding) {
+    await authenticateLocalPasskey(entry.passkeyBinding);
+    pushAuditEvent(
+      'PASSKEY_VERIFIED',
+      `WebAuthn Passkey assertion cryptographically verified for ${entry.handle}.`
+    );
+  }
+
+  let vault: { cryptoKey: CryptoKey; rawBytes: Uint8Array } | null = null;
+  if (entry.hasPin) {
+    if (!entry.wrappedVaultKey) {
+      throw new Error('Account PIN metadata is missing.');
+    }
+    vault = await unwrapVaultKeyWithPin(entry.wrappedVaultKey, pinInput);
+  }
+
+  const session = await ProfileDbSession.open(entry.accountId, vault);
+  await mountUnlockedSession(entry, session);
+  showToast('success', `Mounted isolated database ${session.dbName}`);
+}
+
+function normalizeHandle(raw: string, fallbackName: string): string {
+  const base = (raw.trim() || fallbackName.trim().toLowerCase().replace(/[^a-z0-9_]/g, '')) || 'user';
+  const cleaned = base.replace(/^@+/, '').replace(/[^a-zA-Z0-9_.-]/g, '').slice(0, 20) || 'user';
+  return `@${cleaned}`;
+}
+
+function formatFriendCode(raw: string | undefined, generated: string): string {
+  if (!raw || !raw.trim()) return generated;
+  const cleaned = raw.trim().replace(/[^a-zA-Z0-9-]/g, '').slice(0, 14);
+  return cleaned.length >= 3 ? cleaned : generated;
+}
+
+export async function createNewLocalAccount(input: CreateAccountInput) {
+  const displayName = input.displayName.trim();
+  if (!displayName) {
+    throw new Error('Display name is required.');
+  }
+
+  // Close current profile DB before creating & mounting the new isolated account
+  closeAndClearActiveAccount('Creating new account');
+
+  const keyMaterial = await generateAccountIdentity();
+  const handle = normalizeHandle(input.handle ?? '', displayName);
+  const friendCode = formatFriendCode(input.customFriendCode, keyMaterial.friendCode);
+  const now = Date.now();
+
+  const identity: AccountIdentityProfile = {
+    accountId: keyMaterial.accountId,
+    displayName,
+    handle,
+    friendCode,
+    avatarColor: input.avatarColor || '#6366f1',
+    publicKeyFingerprint: keyMaterial.publicKeyFingerprint,
+    signingPublicJwk: keyMaterial.signingPublicJwk,
+    signingPrivateJwk: keyMaterial.signingPrivateJwk,
+    encryptionPublicJwk: keyMaterial.encryptionPublicJwk,
+    encryptionPrivateJwk: keyMaterial.encryptionPrivateJwk,
+    createdAt: now,
+  };
+
+  const pinTrimmed = input.pin?.trim() ?? '';
+  let vault: { cryptoKey: CryptoKey; rawBytes: Uint8Array } | null = null;
+  let wrappedVaultKey = undefined;
+
+  if (pinTrimmed.length > 0) {
+    vault = await createVaultKey();
+    wrappedVaultKey = await wrapVaultKeyWithPin(vault.rawBytes, pinTrimmed);
+  }
+
+  let passkeyBinding = undefined;
+  if (input.bindPasskey) {
+    passkeyBinding = await registerLocalPasskey(
+      identity.accountId,
+      identity.displayName,
+      identity.handle
+    );
+    pushAuditEvent(
+      'PASSKEY_BOUND',
+      `Registered WebAuthn Passkey for ${identity.handle}.`
+    );
+  }
+
+  const entry: AccountRegistryEntry = {
+    accountId: identity.accountId,
+    displayName: identity.displayName,
+    handle: identity.handle,
+    friendCode: identity.friendCode,
+    avatarColor: identity.avatarColor,
+    publicKeyFingerprint: identity.publicKeyFingerprint,
+    hasPin: pinTrimmed.length > 0,
+    wrappedVaultKey,
+    hasPasskey: Boolean(passkeyBinding),
+    passkeyBinding,
+    createdAt: now,
+    lastActiveAt: now,
+  };
+
+  const session = await ProfileDbSession.open(identity.accountId, vault);
+  await session.saveIdentity(identity);
+
+  if (input.seedSampleData !== false) {
+    await seedSampleChatsForSession(session, identity);
+  }
+
+  await upsertRegisteredAccount(entry);
+  await mountUnlockedSession(entry, session);
+  setShowOnboardingModal(false);
+  setActiveTab('chats');
+  showToast(
+    'success',
+    `Created isolated identity ${identity.handle} (${identity.friendCode})`
+  );
+}
+
+export async function selectChatThread(chatId: string) {
+  const session = activeDbSession;
+  const identity = activeIdentity();
+  if (!session || !identity) return;
+
+  setSelectedChatId(chatId);
+  const loaded = await session.listMessagesForChat(chatId, identity.signingPublicJwk);
+  setMessages(loaded);
+}
+
+export async function createGroupChatAction(
+  groupName: string,
+  rawMemberCodes: string
+) {
+  const session = activeDbSession;
+  const identity = activeIdentity();
+  if (!session || !identity) throw new Error('No unlocked account mounted.');
+
+  const name = groupName.trim();
+  if (!name) throw new Error('Group name is required.');
+
+  const ownNorm = normalizeFriendCode(identity.friendCode);
+  const memberCodes = rawMemberCodes
+    .split(/[,\s]+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length >= 4 && normalizeFriendCode(s) !== ownNorm);
+
+  const uniqueCodes: string[] = [];
+  const seen = new Set<string>();
+  for (const code of memberCodes) {
+    const norm = normalizeFriendCode(code);
+    if (!seen.has(norm)) {
+      seen.add(norm);
+      uniqueCodes.push(code.toUpperCase());
+    }
+  }
+
+  if (uniqueCodes.length === 0) {
+    throw new Error('Add at least one member friend code.');
+  }
+
+  const groupId = `grp_${bytesToHex(randomBytes(6))}`;
+  const groupKeyRaw = randomBytes(32);
+  const groupKeyBase64 = bytesToBase64(groupKeyRaw);
+  const members: GroupMember[] = [
+    {
+      friendCode: identity.friendCode,
+      name: identity.displayName,
+      handle: identity.handle,
+      avatarColor: identity.avatarColor,
+      isAdmin: true,
+    },
+    ...uniqueCodes.map((code) => ({
+      friendCode: code,
+      name: code,
+      isAdmin: false,
+    })),
+  ];
+
+  const palette = ['#6366f1', '#10b981', '#3b82f6', '#f59e0b', '#ec4899', '#14b8a6'];
+  const color = palette[Math.floor(Math.random() * palette.length)];
+  const now = Date.now();
+
+  const groupChat: ChatThread = {
+    id: groupId,
+    isGroup: true,
+    groupId,
+    groupKeyBase64,
+    groupMembers: members,
+    groupAdmins: [ownNorm],
+    peerName: name,
+    peerHandle: `${members.length} members`,
+    peerFriendCode: groupId,
+    avatarColor: color,
+    lastMessagePreview: `Group created (${members.length} members)`,
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  await session.saveChat(groupChat);
+  const updatedChats = await session.listChats();
+  batch(() => {
+    setChats(updatedChats);
+    setSelectedChatId(groupId);
+    setMessages([]);
+  });
+
+  const inviteSig = await signMessageContent(
+    `group-invite:${groupId}`,
+    now,
+    identity.signingPrivateJwk
+  );
+
+  for (const memberCode of uniqueCodes) {
+    const lookup = await liveMessenger.lookupPeerKeys(memberCode);
+    let encryptedPayload: Awaited<ReturnType<typeof encryptJsonWithVaultKey>> | undefined;
+    if (lookup?.encryptionPublicJwk) {
+      const sharedKey = await derivePeerSharedKey(
+        identity.encryptionPrivateJwk,
+        lookup.encryptionPublicJwk
+      );
+      encryptedPayload = await encryptJsonWithVaultKey(
+        {
+          groupId,
+          groupName: name,
+          groupKeyBase64,
+          groupMembers: members,
+        },
+        sharedKey
+      );
+    }
+
+    liveMessenger.send({
+      type: 'group-invite',
+      messageId: `ginv_${bytesToHex(randomBytes(6))}`,
+      toFriendCode: memberCode,
+      fromFriendCode: identity.friendCode,
+      fromName: identity.displayName,
+      fromHandle: identity.handle,
+      fromAvatarColor: identity.avatarColor,
+      fromSigningPublicJwk: identity.signingPublicJwk,
+      fromEncryptionPublicJwk: identity.encryptionPublicJwk,
+      groupId: encryptedPayload ? undefined : groupId,
+      groupName: encryptedPayload ? undefined : name,
+      groupKeyBase64: encryptedPayload ? undefined : groupKeyBase64,
+      groupMembers: encryptedPayload ? undefined : members,
+      encryptedPayload,
+      timestamp: now,
+      signature: inviteSig,
+    });
+  }
+
+  await refreshStorageEstimate();
+  showToast('success', `Created group "${name}" (${members.length} members)`);
+}
+
+async function sendGroupUpdateToMembers(
+  identity: AccountIdentityProfile,
+  groupChat: ChatThread,
+  recipients: GroupMember[],
+  newGroupKeyBase64: string,
+  newMembers: GroupMember[],
+  newAdmins: string[],
+  now: number
+) {
+  const groupId = groupChat.groupId ?? groupChat.id;
+  const sig = await signMessageContent(
+    `group-update:${groupId}`,
+    now,
+    identity.signingPrivateJwk
+  );
+  const ownNorm = normalizeFriendCode(identity.friendCode);
+
+  for (const member of recipients) {
+    if (normalizeFriendCode(member.friendCode) === ownNorm) continue;
+    const lookup = await liveMessenger.lookupPeerKeys(member.friendCode);
+    let encryptedPayload: Awaited<ReturnType<typeof encryptJsonWithVaultKey>> | undefined;
+    if (lookup?.encryptionPublicJwk) {
+      const sharedKey = await derivePeerSharedKey(
+        identity.encryptionPrivateJwk,
+        lookup.encryptionPublicJwk
+      );
+      encryptedPayload = await encryptJsonWithVaultKey(
+        {
+          groupId,
+          groupName: groupChat.peerName,
+          groupKeyBase64: newGroupKeyBase64,
+          groupMembers: newMembers,
+          groupAdmins: newAdmins,
+        },
+        sharedKey
+      );
+    }
+
+    liveMessenger.send({
+      type: 'group-update',
+      messageId: `gupd_${bytesToHex(randomBytes(6))}`,
+      toFriendCode: member.friendCode,
+      fromFriendCode: identity.friendCode,
+      fromName: identity.displayName,
+      fromHandle: identity.handle,
+      fromAvatarColor: identity.avatarColor,
+      fromSigningPublicJwk: identity.signingPublicJwk,
+      fromEncryptionPublicJwk: identity.encryptionPublicJwk,
+      groupId: encryptedPayload ? undefined : groupId,
+      groupName: encryptedPayload ? undefined : groupChat.peerName,
+      groupKeyBase64: encryptedPayload ? undefined : newGroupKeyBase64,
+      groupMembers: encryptedPayload ? undefined : newMembers,
+      groupAdmins: encryptedPayload ? undefined : newAdmins,
+      encryptedPayload,
+      timestamp: now,
+      signature: sig,
+    });
+  }
+}
+
+export async function addGroupMemberAction(groupId: string, rawCode: string) {
+  const session = activeDbSession;
+  const identity = activeIdentity();
+  if (!session || !identity) return;
+
+  const groupChat = chats().find((c) => c.id === groupId || c.groupId === groupId);
+  if (!groupChat || !groupChat.isGroup || !groupChat.groupKeyBase64) return;
+
+  const ownNorm = normalizeFriendCode(identity.friendCode);
+  const admins = (groupChat.groupAdmins ?? []).map(normalizeFriendCode);
+  if (admins.length > 0 && !admins.includes(ownNorm)) {
+    throw new Error('Only group admins can add members.');
+  }
+
+  const cleanCode = rawCode.trim().toUpperCase();
+  const normNew = normalizeFriendCode(cleanCode);
+  if (normNew.length < 4) throw new Error('Enter a valid friend code.');
+
+  const existingMembers = groupChat.groupMembers ?? [];
+  if (existingMembers.some((m) => normalizeFriendCode(m.friendCode) === normNew)) {
+    throw new Error('That member is already in the group.');
+  }
+
+  const now = Date.now();
+  const newMembers: GroupMember[] = [
+    ...existingMembers,
+    { friendCode: cleanCode, name: cleanCode, isAdmin: false },
+  ];
+  const newAdmins = groupChat.groupAdmins ?? [ownNorm];
+
+  const updatedGroup: ChatThread = {
+    ...groupChat,
+    groupMembers: newMembers,
+    groupAdmins: newAdmins,
+    peerHandle: `${newMembers.length} members`,
+    lastMessagePreview: `Added ${cleanCode}`,
+    updatedAt: now,
+  };
+
+  await session.saveChat(updatedGroup);
+  setChats(await session.listChats());
+
+  // Send encrypted group-invite to the newly added member
+  const lookup = await liveMessenger.lookupPeerKeys(cleanCode);
+  let encryptedInvite: Awaited<ReturnType<typeof encryptJsonWithVaultKey>> | undefined;
+  if (lookup?.encryptionPublicJwk) {
+    const sharedKey = await derivePeerSharedKey(
+      identity.encryptionPrivateJwk,
+      lookup.encryptionPublicJwk
+    );
+    encryptedInvite = await encryptJsonWithVaultKey(
+      {
+        groupId: updatedGroup.groupId ?? updatedGroup.id,
+        groupName: updatedGroup.peerName,
+        groupKeyBase64: updatedGroup.groupKeyBase64,
+        groupMembers: newMembers,
+        groupAdmins: newAdmins,
+      },
+      sharedKey
+    );
+  }
+  const inviteSig = await signMessageContent(
+    `group-invite:${updatedGroup.groupId ?? updatedGroup.id}`,
+    now,
+    identity.signingPrivateJwk
+  );
+  liveMessenger.send({
+    type: 'group-invite',
+    messageId: `ginv_${bytesToHex(randomBytes(6))}`,
+    toFriendCode: cleanCode,
+    fromFriendCode: identity.friendCode,
+    fromName: identity.displayName,
+    fromHandle: identity.handle,
+    fromAvatarColor: identity.avatarColor,
+    fromSigningPublicJwk: identity.signingPublicJwk,
+    fromEncryptionPublicJwk: identity.encryptionPublicJwk,
+    groupId: encryptedInvite ? undefined : updatedGroup.groupId ?? updatedGroup.id,
+    groupName: encryptedInvite ? undefined : updatedGroup.peerName,
+    groupKeyBase64: encryptedInvite ? undefined : updatedGroup.groupKeyBase64,
+    groupMembers: encryptedInvite ? undefined : newMembers,
+    groupAdmins: encryptedInvite ? undefined : newAdmins,
+    encryptedPayload: encryptedInvite,
+    timestamp: now,
+    signature: inviteSig,
+  });
+
+  // Notify existing members of updated member list
+  await sendGroupUpdateToMembers(
+    identity,
+    updatedGroup,
+    existingMembers,
+    updatedGroup.groupKeyBase64!,
+    newMembers,
+    newAdmins,
+    now
+  );
+  showToast('success', `Added ${cleanCode} to ${updatedGroup.peerName}`);
+}
+
+export async function removeGroupMemberAction(groupId: string, memberCode: string) {
+  const session = activeDbSession;
+  const identity = activeIdentity();
+  if (!session || !identity) return;
+
+  const groupChat = chats().find((c) => c.id === groupId || c.groupId === groupId);
+  if (!groupChat || !groupChat.isGroup) return;
+
+  const ownNorm = normalizeFriendCode(identity.friendCode);
+  const targetNorm = normalizeFriendCode(memberCode);
+  const admins = (groupChat.groupAdmins ?? []).map(normalizeFriendCode);
+  if (admins.length > 0 && !admins.includes(ownNorm)) {
+    throw new Error('Only group admins can remove members.');
+  }
+  if (targetNorm === ownNorm) {
+    await leaveGroupAction(groupId);
+    return;
+  }
+
+  const remainingMembers = (groupChat.groupMembers ?? []).filter(
+    (m) => normalizeFriendCode(m.friendCode) !== targetNorm
+  );
+  const remainingAdmins = (groupChat.groupAdmins ?? [ownNorm]).filter(
+    (a) => normalizeFriendCode(a) !== targetNorm
+  );
+
+  // Rotate the 256-bit group AES-GCM key so the removed member cannot read future messages
+  const rotatedKeyBase64 = bytesToBase64(randomBytes(32));
+  const now = Date.now();
+
+  const updatedGroup: ChatThread = {
+    ...groupChat,
+    groupKeyBase64: rotatedKeyBase64,
+    groupMembers: remainingMembers,
+    groupAdmins: remainingAdmins,
+    peerHandle: `${remainingMembers.length} members`,
+    lastMessagePreview: `Removed ${memberCode} (key rotated)`,
+    updatedAt: now,
+  };
+
+  await session.saveChat(updatedGroup);
+  setChats(await session.listChats());
+
+  await sendGroupUpdateToMembers(
+    identity,
+    updatedGroup,
+    remainingMembers,
+    rotatedKeyBase64,
+    remainingMembers,
+    remainingAdmins,
+    now
+  );
+  showToast('success', `Removed ${memberCode} & rotated group key`);
+}
+
+export async function leaveGroupAction(groupId: string) {
+  const session = activeDbSession;
+  const identity = activeIdentity();
+  if (!session || !identity) return;
+
+  const groupChat = chats().find((c) => c.id === groupId || c.groupId === groupId);
+  if (!groupChat || !groupChat.isGroup) return;
+
+  const ownNorm = normalizeFriendCode(identity.friendCode);
+  const remainingMembers = (groupChat.groupMembers ?? []).filter(
+    (m) => normalizeFriendCode(m.friendCode) !== ownNorm
+  );
+  let remainingAdmins = (groupChat.groupAdmins ?? []).filter(
+    (a) => normalizeFriendCode(a) !== ownNorm
+  );
+  if (remainingAdmins.length === 0 && remainingMembers.length > 0) {
+    remainingAdmins = [normalizeFriendCode(remainingMembers[0].friendCode)];
+  }
+
+  if (remainingMembers.length > 0) {
+    const rotatedKeyBase64 = bytesToBase64(randomBytes(32));
+    await sendGroupUpdateToMembers(
+      identity,
+      groupChat,
+      remainingMembers,
+      rotatedKeyBase64,
+      remainingMembers,
+      remainingAdmins,
+      Date.now()
+    );
+  }
+
+  await deleteChatThreadAction(groupChat.id);
+  showToast('info', `Left group "${groupChat.peerName}"`);
+}
+
+export async function deleteMessageAction(messageId: string) {
+  const session = activeDbSession;
+  const identity = activeIdentity();
+  const chat = selectedChat();
+  if (!session || !identity || !chat) return;
+
+  const target = messages().find((m) => m.id === messageId);
+  if (!target) return;
+
+  // Enforce sender-only or unsent deletion rule
+  const canDelete =
+    target.sender === 'self' || target.deliveryStatus === 'pending';
+  if (!canDelete) {
+    showToast('error', 'Only the sender can delete a sent message.');
+    return;
+  }
+
+  const remaining = messages().filter((m) => m.id !== messageId);
+  const lastMsg = remaining[remaining.length - 1];
+  const updatedChat: ChatThread = {
+    ...chat,
+    lastMessagePreview: lastMsg
+      ? lastMsg.attachment
+        ? `📎 ${lastMsg.attachment.fileName}`
+        : lastMsg.content
+      : 'No messages yet',
+    updatedAt: Date.now(),
+  };
+
+  await session.deleteMessage(messageId, updatedChat);
+  recordTombstones(identity.accountId, [messageId]);
+  const updatedChats = await session.listChats();
+
+  batch(() => {
+    setMessages(remaining);
+    setChats(updatedChats);
+  });
+
+  // Mirror deletion tombstone to any other open device running this same account
+  void deriveSelfSyncKey(identity).then(async (selfKey) => {
+    const payload = await encryptJsonWithVaultKey(
+      { deletedMessageIds: [messageId] },
+      selfKey
+    );
+    liveMessenger.sendSelfSync('sync-delete', payload);
+  });
+
+  // Propagate deletion only if the message was already sent by us
+  if (target.sender === 'self' && target.deliveryStatus !== 'pending') {
+    const now = Date.now();
+    const delSig = await signMessageContent(
+      `delete:${messageId}`,
+      now,
+      identity.signingPrivateJwk
+    );
+
+    if (chat.isGroup && chat.groupId && chat.groupMembers) {
+      const ownNorm = normalizeFriendCode(identity.friendCode);
+      for (const member of chat.groupMembers) {
+        if (normalizeFriendCode(member.friendCode) === ownNorm) continue;
+        liveMessenger.send({
+          type: 'message-delete',
+          messageId: `del_${bytesToHex(randomBytes(6))}`,
+          targetMessageId: messageId,
+          groupId: chat.groupId,
+          toFriendCode: member.friendCode,
+          fromFriendCode: identity.friendCode,
+          fromName: identity.displayName,
+          fromHandle: identity.handle,
+          fromAvatarColor: identity.avatarColor,
+          fromSigningPublicJwk: identity.signingPublicJwk,
+          timestamp: now,
+          signature: delSig,
+        });
+      }
+    } else {
+      liveMessenger.send({
+        type: 'message-delete',
+        messageId: `del_${bytesToHex(randomBytes(6))}`,
+        targetMessageId: messageId,
+        toFriendCode: chat.peerFriendCode,
+        fromFriendCode: identity.friendCode,
+        fromName: identity.displayName,
+        fromHandle: identity.handle,
+        fromAvatarColor: identity.avatarColor,
+        fromSigningPublicJwk: identity.signingPublicJwk,
+        timestamp: now,
+        signature: delSig,
+      });
+    }
+  }
+}
+
+export async function createNewChatThread(
+  peerName: string,
+  peerFriendCode: string
+) {
+  const session = activeDbSession;
+  if (!session) throw new Error('No unlocked account mounted.');
+
+  const name = peerName.trim();
+  const code = peerFriendCode.trim() || '510-892';
+  if (!name) throw new Error('Contact display name is required.');
+
+  const palette = ['#10b981', '#3b82f6', '#f59e0b', '#ec4899', '#8b5cf6', '#14b8a6'];
+  const color = palette[Math.floor(Math.random() * palette.length)];
+  const now = Date.now();
+
+  const chat: ChatThread = {
+    id: `chat_${bytesToHex(randomBytes(6))}`,
+    peerName: name,
+    peerHandle: normalizeHandle('', name),
+    peerFriendCode: code,
+    avatarColor: color,
+    lastMessagePreview: 'No messages yet',
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  await session.saveChat(chat);
+  const updatedChats = await session.listChats();
+  batch(() => {
+    setChats(updatedChats);
+    setSelectedChatId(chat.id);
+    setMessages([]);
+  });
+  await refreshStorageEstimate();
+}
+
+export async function deleteChatThreadAction(chatId: string) {
+  const session = activeDbSession;
+  const identity = activeIdentity();
+  if (!session || !identity) return;
+
+  await session.deleteChat(chatId);
+  const updatedChats = await session.listChats();
+  const nextId =
+    selectedChatId() === chatId ? (updatedChats[0]?.id ?? null) : selectedChatId();
+  const nextMsgs = nextId
+    ? await session.listMessagesForChat(nextId, identity.signingPublicJwk)
+    : [];
+
+  batch(() => {
+    setChats(updatedChats);
+    setSelectedChatId(nextId);
+    setMessages(nextMsgs);
+  });
+  await refreshStorageEstimate();
+}
+
+async function saveIncomingAttachmentMessage(options: {
+  messageId: string;
+  fromFriendCode: string;
+  fromName: string;
+  fromHandle: string;
+  fromAvatarColor: string;
+  fromEncryptionPublicJwk?: JsonWebKey;
+  timestamp: number;
+  content: string;
+  signature?: string;
+  signatureVerified?: boolean;
+  e2eEncrypted?: boolean;
+  attachment?: ChatAttachment;
+}) {
+  const session = activeDbSession;
+  const identity = activeIdentity();
+  if (!session || !identity || !session.isOpen()) return;
+
+  const normalizedSender = normalizeFriendCode(options.fromFriendCode);
+  let targetChat = chats().find(
+    (c) => normalizeFriendCode(c.peerFriendCode) === normalizedSender
+  );
+
+  const preview = options.attachment
+    ? `📎 ${options.attachment.fileName}`
+    : options.content;
+
+  if (!targetChat) {
+    const palette = ['#10b981', '#3b82f6', '#f59e0b', '#ec4899', '#8b5cf6', '#14b8a6'];
+    const color =
+      options.fromAvatarColor ||
+      palette[Math.floor(Math.random() * palette.length)];
+    targetChat = {
+      id: `chat_${bytesToHex(randomBytes(6))}`,
+      peerName: options.fromName || options.fromHandle || options.fromFriendCode,
+      peerHandle: options.fromHandle || `@${options.fromFriendCode}`,
+      peerFriendCode: options.fromFriendCode,
+      peerEncryptionPublicJwk: options.fromEncryptionPublicJwk,
+      avatarColor: color,
+      lastMessagePreview: preview,
+      createdAt: options.timestamp,
+      updatedAt: options.timestamp,
+    };
+  } else {
+    targetChat = {
+      ...targetChat,
+      peerEncryptionPublicJwk:
+        options.fromEncryptionPublicJwk ?? targetChat.peerEncryptionPublicJwk,
+      lastMessagePreview: preview,
+      updatedAt: Math.max(targetChat.updatedAt, options.timestamp),
+    };
+  }
+
+  const incomingMsg: ChatMessage = {
+    id: options.messageId,
+    chatId: targetChat.id,
+    sender: 'peer',
+    content: options.content,
+    timestamp: options.timestamp,
+    signature: options.signature,
+    signatureVerified: options.signatureVerified,
+    e2eEncrypted: options.e2eEncrypted,
+    attachment: options.attachment,
+  };
+
+  await session.saveMessage(incomingMsg, targetChat);
+  const updatedChats = await session.listChats();
+
+  batch(() => {
+    setChats(updatedChats);
+    if (selectedChatId() === targetChat!.id) {
+      setMessages((prev) =>
+        prev.some((m) => m.id === incomingMsg.id) ? prev : [...prev, incomingMsg]
+      );
+    } else {
+      showToast(
+        'info',
+        options.attachment
+          ? `${targetChat!.peerName} sent ${options.attachment.fileName}`
+          : `New message from ${targetChat!.peerName}`
+      );
+    }
+  });
+  await refreshStorageEstimate();
+}
+
+async function deriveSelfSyncKey(identity: AccountIdentityProfile): Promise<CryptoKey> {
+  return derivePeerSharedKey(
+    identity.encryptionPrivateJwk,
+    identity.encryptionPublicJwk
+  );
+}
+
+const MAX_TOMBSTONES = 1000;
+
+function getTombstoneStorageKey(accountId: string): string {
+  return `msg_tombstones_${accountId}`;
+}
+
+function loadTombstones(accountId: string): Set<string> {
+  if (typeof localStorage === 'undefined') return new Set();
+  try {
+    const raw = localStorage.getItem(getTombstoneStorageKey(accountId));
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw) as unknown;
+    if (Array.isArray(parsed)) {
+      return new Set(parsed.filter((id): id is string => typeof id === 'string'));
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return new Set();
+}
+
+function saveTombstones(accountId: string, set: Set<string>) {
+  if (typeof localStorage === 'undefined') return;
+  try {
+    const arr = Array.from(set);
+    const trimmed = arr.length > MAX_TOMBSTONES ? arr.slice(arr.length - MAX_TOMBSTONES) : arr;
+    localStorage.setItem(getTombstoneStorageKey(accountId), JSON.stringify(trimmed));
+  } catch {
+    // ignore quota errors
+  }
+}
+
+function recordTombstones(accountId: string, ids: string[]): Set<string> {
+  const set = loadTombstones(accountId);
+  let modified = false;
+  for (const id of ids) {
+    if (id && !set.has(id)) {
+      set.add(id);
+      modified = true;
+    }
+  }
+  if (modified) saveTombstones(accountId, set);
+  return set;
+}
+
+async function handleIncomingSelfSync(env: SelfSyncEnvelope) {
+  const session = activeDbSession;
+  const identity = activeIdentity();
+  if (!session || !identity || !session.isOpen()) return;
+
+  if (env.action === 'sync-request') {
+    const [allChats, allMessages] = await Promise.all([
+      session.listChats(),
+      session.listAllMessages(),
+    ]);
+    const deletedMessageIds = Array.from(loadTombstones(identity.accountId));
+    if (allChats.length === 0 && allMessages.length === 0 && deletedMessageIds.length === 0) {
+      return;
+    }
+
+    // Exclude large inline base64 attachments from the 64 KB WebSocket sync snapshot
+    const slimMessages = allMessages.map((m) =>
+      m.attachment?.dataBase64 && m.attachment.dataBase64.length > 24_000
+        ? { ...m, attachment: { ...m.attachment, dataBase64: undefined } }
+        : m
+    );
+
+    const selfKey = await deriveSelfSyncKey(identity);
+    const encryptedPayload = await encryptJsonWithVaultKey(
+      { chats: allChats, messages: slimMessages, deletedMessageIds },
+      selfKey
+    );
+    liveMessenger.sendSelfSync('sync-snapshot', encryptedPayload);
+    return;
+  }
+
+  if (!env.encryptedPayload) return;
+
+  try {
+    const selfKey = await deriveSelfSyncKey(identity);
+    const data = await decryptJsonWithVaultKey<{
+      chats?: ChatThread[];
+      messages?: ChatMessage[];
+      deletedMessageIds?: string[];
+    }>(env.encryptedPayload, selfKey);
+
+    // Handle live delete mirror or tombstone merge from snapshot
+    const incomingDeletes = Array.isArray(data.deletedMessageIds)
+      ? data.deletedMessageIds.filter((id): id is string => typeof id === 'string')
+      : [];
+
+    const tombstones =
+      incomingDeletes.length > 0
+        ? recordTombstones(identity.accountId, incomingDeletes)
+        : loadTombstones(identity.accountId);
+
+    let changed = false;
+
+    if (incomingDeletes.length > 0) {
+      const existingMsgsForDelete = await session.listAllMessages();
+      for (const m of existingMsgsForDelete) {
+        if (tombstones.has(m.id)) {
+          await session.deleteMessage(m.id);
+          changed = true;
+        }
+      }
+      if (env.action === 'sync-delete') {
+        if (changed) {
+          setMessages((prev) => prev.filter((m) => !tombstones.has(m.id)));
+        }
+        return;
+      }
+    }
+
+    const incomingChats = Array.isArray(data.chats) ? data.chats : [];
+    const incomingMessages = Array.isArray(data.messages) ? data.messages : [];
+    if (incomingChats.length === 0 && incomingMessages.length === 0 && !changed) return;
+
+    const existingChats = await session.listChats();
+    const existingChatMap = new Map(existingChats.map((c) => [c.id, c]));
+
+    for (const c of incomingChats) {
+      const local = existingChatMap.get(c.id);
+      if (!local) {
+        await session.saveChat(c);
+        existingChatMap.set(c.id, c);
+        changed = true;
+      } else if (c.updatedAt > local.updatedAt) {
+        await session.saveChat({
+          ...local,
+          lastMessagePreview: c.lastMessagePreview,
+          updatedAt: c.updatedAt,
+          peerEncryptionPublicJwk:
+            local.peerEncryptionPublicJwk ?? c.peerEncryptionPublicJwk,
+        });
+        changed = true;
+      }
+    }
+
+    const existingMessages = await session.listAllMessages();
+    const existingMsgIds = new Set(existingMessages.map((m) => m.id));
+
+    for (const m of incomingMessages) {
+      // Never resurrect a message that was tombstoned/deleted on either device
+      if (tombstones.has(m.id) || existingMsgIds.has(m.id)) continue;
+      const parentChat = existingChatMap.get(m.chatId);
+      await session.saveMessage(m, parentChat);
+      existingMsgIds.add(m.id);
+      changed = true;
+    }
+
+    if (changed) {
+      const refreshedChats = await session.listChats();
+      const activeChatId = selectedChatId() ?? refreshedChats[0]?.id ?? null;
+      const refreshedMsgs = activeChatId
+        ? await session.listMessagesForChat(activeChatId, identity.signingPublicJwk)
+        : [];
+      batch(() => {
+        setChats(refreshedChats);
+        setSelectedChatId(activeChatId);
+        setMessages(refreshedMsgs);
+      });
+      await refreshStorageEstimate();
+    }
+  } catch {
+    // Ignore sync payloads that fail self-key decryption
+  }
+}
+
+async function handleIncomingFileOffer(offer: IncomingFileOffer) {
+  const session = activeDbSession;
+  if (!session || !session.isOpen()) return;
+
+  const meta = offer.fileMeta;
+  const useStun = typeof window !== 'undefined' && window.location.protocol === 'https:';
+
+  try {
+    await startSignaledReceiverSession({
+      pairingCode: offer.roomCode,
+      usePublicStun: useStun,
+      onProgress: () => {
+        // silent background receive inside chat
+      },
+      onArchiveReceived: async (archive) => {
+        try {
+          const plainBytes = await decryptFileBytes(
+            archive.encryptedBytes,
+            meta.keyBase64,
+            meta.ivBase64,
+            meta.sha256
+          );
+          await saveIncomingAttachmentMessage({
+            messageId: meta.messageId,
+            fromFriendCode: meta.fromFriendCode,
+            fromName: meta.fromName,
+            fromHandle: meta.fromHandle,
+            fromAvatarColor: meta.fromAvatarColor,
+            timestamp: meta.timestamp,
+            content: '',
+            e2eEncrypted: true,
+            attachment: {
+              fileId: meta.fileId,
+              fileName: meta.fileName,
+              mimeType: meta.mimeType,
+              sizeBytes: meta.sizeBytes,
+              sha256: meta.sha256,
+              transport: 'p2p',
+              dataBase64: bytesToBase64(plainBytes),
+            },
+          });
+        } catch (err) {
+          showToast(
+            'error',
+            err instanceof Error ? err.message : 'Failed to decrypt incoming P2P file.'
+          );
+        }
+      },
+      onError: () => {
+        // Sender will seamlessly fall back to encrypted-drop if P2P cannot connect
+      },
+    });
+  } catch {
+    // ignore; sender handles fallback
+  }
+}
+
+async function handleIncomingLiveMessage(packet: LiveChatPacket) {
+  const session = activeDbSession;
+  const identity = activeIdentity();
+  if (!session || !identity || !session.isOpen()) return;
+
+  // --- Handle Group Member Update / Key Rotation ---
+  if (packet.type === 'group-update') {
+    let updGroupId = packet.groupId;
+    let updGroupName = packet.groupName;
+    let updGroupKey = packet.groupKeyBase64;
+    let updMembers = packet.groupMembers;
+    let updAdmins = packet.groupAdmins;
+
+    if (packet.encryptedPayload && packet.fromEncryptionPublicJwk) {
+      try {
+        const sharedKey = await derivePeerSharedKey(
+          identity.encryptionPrivateJwk,
+          packet.fromEncryptionPublicJwk
+        );
+        const decrypted = await decryptJsonWithVaultKey<{
+          groupId: string;
+          groupName?: string;
+          groupKeyBase64?: string;
+          groupMembers?: GroupMember[];
+          groupAdmins?: string[];
+        }>(packet.encryptedPayload, sharedKey);
+        updGroupId = decrypted.groupId;
+        updGroupName = decrypted.groupName;
+        updGroupKey = decrypted.groupKeyBase64;
+        updMembers = decrypted.groupMembers;
+        updAdmins = decrypted.groupAdmins;
+      } catch {
+        return;
+      }
+    }
+
+    if (!updGroupId) return;
+    const validSig = await verifyMessageSignature(
+      `group-update:${updGroupId}`,
+      packet.timestamp,
+      packet.signature,
+      packet.fromSigningPublicJwk
+    );
+    if (!validSig) return;
+
+    const existing = chats().find(
+      (c) => c.isGroup && (c.groupId === updGroupId || c.id === updGroupId)
+    );
+    if (!existing) return;
+
+    const updatedGroup: ChatThread = {
+      ...existing,
+      peerName: updGroupName ?? existing.peerName,
+      groupKeyBase64: updGroupKey ?? existing.groupKeyBase64,
+      groupMembers: updMembers ?? existing.groupMembers,
+      groupAdmins: updAdmins ?? existing.groupAdmins,
+      peerHandle: `${(updMembers ?? existing.groupMembers ?? []).length} members`,
+      updatedAt: Math.max(existing.updatedAt, packet.timestamp),
+    };
+    await session.saveChat(updatedGroup);
+    setChats(await session.listChats());
+    return;
+  }
+
+  // --- Handle Sender-Only Remote Message Deletion ---
+  if (packet.type === 'message-delete' && packet.targetMessageId) {
+    const validSig = await verifyMessageSignature(
+      `delete:${packet.targetMessageId}`,
+      packet.timestamp,
+      packet.signature,
+      packet.fromSigningPublicJwk
+    );
+    if (!validSig) return;
+
+    const allMsgs = await session.listAllMessages();
+    const targetMsg = allMsgs.find((m) => m.id === packet.targetMessageId);
+    if (!targetMsg) return;
+
+    // Only allow deleting if the packet's authenticated sender matches the message's sender
+    const fromNorm = normalizeFriendCode(packet.fromFriendCode);
+    const matchesSender =
+      targetMsg.sender === 'peer' &&
+      (!targetMsg.senderFriendCode ||
+        normalizeFriendCode(targetMsg.senderFriendCode) === fromNorm);
+    if (!matchesSender) return;
+
+    await session.deleteMessage(targetMsg.id);
+    recordTombstones(identity.accountId, [targetMsg.id]);
+    if (selectedChatId() === targetMsg.chatId) {
+      setMessages((prev) => prev.filter((m) => m.id !== targetMsg.id));
+    }
+    return;
+  }
+
+  // --- Handle Group Invite ---
+  if (packet.type === 'group-invite') {
+    let inviteGroupId = packet.groupId;
+    let inviteGroupName = packet.groupName;
+    let inviteGroupKey = packet.groupKeyBase64;
+    let inviteMembers = packet.groupMembers;
+    let inviteAdmins = packet.groupAdmins;
+
+    if (packet.encryptedPayload && packet.fromEncryptionPublicJwk) {
+      try {
+        const sharedKey = await derivePeerSharedKey(
+          identity.encryptionPrivateJwk,
+          packet.fromEncryptionPublicJwk
+        );
+        const decrypted = await decryptJsonWithVaultKey<{
+          groupId: string;
+          groupName: string;
+          groupKeyBase64: string;
+          groupMembers: GroupMember[];
+          groupAdmins?: string[];
+        }>(packet.encryptedPayload, sharedKey);
+        inviteGroupId = decrypted.groupId;
+        inviteGroupName = decrypted.groupName;
+        inviteGroupKey = decrypted.groupKeyBase64;
+        inviteMembers = decrypted.groupMembers;
+        inviteAdmins = decrypted.groupAdmins;
+      } catch {
+        return;
+      }
+    }
+
+    if (!inviteGroupId || !inviteGroupKey || !inviteGroupName) return;
+
+    const existing = chats().find((c) => c.groupId === inviteGroupId || c.id === inviteGroupId);
+    if (!existing) {
+      const palette = ['#6366f1', '#10b981', '#3b82f6', '#f59e0b', '#ec4899', '#14b8a6'];
+      const color = palette[Math.floor(Math.random() * palette.length)];
+      const groupThread: ChatThread = {
+        id: inviteGroupId,
+        isGroup: true,
+        groupId: inviteGroupId,
+        groupKeyBase64: inviteGroupKey,
+        groupMembers: inviteMembers ?? [],
+        groupAdmins: inviteAdmins ?? [normalizeFriendCode(packet.fromFriendCode)],
+        peerName: inviteGroupName,
+        peerHandle: `${(inviteMembers?.length ?? 1)} members`,
+        peerFriendCode: inviteGroupId,
+        avatarColor: color,
+        lastMessagePreview: `Added by ${packet.fromName || packet.fromFriendCode}`,
+        createdAt: packet.timestamp,
+        updatedAt: packet.timestamp,
+      };
+      await session.saveChat(groupThread);
+      const updatedChats = await session.listChats();
+      setChats(updatedChats);
+      showToast('info', `Added to group "${inviteGroupName}"`);
+    }
+    return;
+  }
+
+  // --- Handle Group Message ---
+  if (packet.type === 'group-message' && packet.groupId) {
+    const groupThread = chats().find(
+      (c) => c.isGroup && (c.groupId === packet.groupId || c.id === packet.groupId)
+    );
+    if (!groupThread || !groupThread.groupKeyBase64) return;
+
+    let decodedContent = packet.content ?? '';
+    let decodedAttachment = packet.attachment;
+    let e2eEncrypted = false;
+
+    if (packet.encryptedPayload) {
+      try {
+        const groupCryptoKey = await importVaultKey(
+          base64ToBytes(groupThread.groupKeyBase64)
+        );
+        const decrypted = await decryptJsonWithVaultKey<
+          string | { content?: string; attachment?: ChatAttachment }
+        >(packet.encryptedPayload, groupCryptoKey);
+        if (typeof decrypted === 'string') {
+          decodedContent = decrypted;
+        } else {
+          decodedContent = decrypted.content ?? '';
+          decodedAttachment = decrypted.attachment ?? decodedAttachment;
+        }
+        e2eEncrypted = true;
+      } catch {
+        decodedContent = '[Unable to decrypt group message]';
+      }
+    }
+
+    // Fetch blind encrypted group attachment (do not delete immediately so other group members can fetch until TTL expires)
+    if (
+      decodedAttachment &&
+      decodedAttachment.transport === 'encrypted-drop' &&
+      decodedAttachment.dropId &&
+      decodedAttachment.keyBase64 &&
+      decodedAttachment.ivBase64 &&
+      !decodedAttachment.dataBase64
+    ) {
+      try {
+        const dropUrl = getBlobEndpointUrl(decodedAttachment.dropId);
+        const res = await fetch(dropUrl);
+        if (res.ok) {
+          const ciphertext = new Uint8Array(await res.arrayBuffer());
+          const plainBytes = await decryptFileBytes(
+            ciphertext,
+            decodedAttachment.keyBase64,
+            decodedAttachment.ivBase64,
+            decodedAttachment.sha256
+          );
+          decodedAttachment = {
+            ...decodedAttachment,
+            dataBase64: bytesToBase64(plainBytes),
+            dropId: undefined,
+            keyBase64: undefined,
+            ivBase64: undefined,
+          };
+        }
+      } catch {
+        showToast('error', `Could not download group file ${decodedAttachment.fileName}`);
+      }
+    }
+
+    const isVerified = await verifyMessageSignature(
+      decodedContent,
+      packet.timestamp,
+      packet.signature,
+      packet.fromSigningPublicJwk
+    );
+
+    const preview = decodedAttachment
+      ? `${packet.fromName}: 📎 ${decodedAttachment.fileName}`
+      : `${packet.fromName}: ${decodedContent}`;
+
+    const updatedGroup: ChatThread = {
+      ...groupThread,
+      lastMessagePreview: preview,
+      updatedAt: Math.max(groupThread.updatedAt, packet.timestamp),
+    };
+
+    const incomingMsg: ChatMessage = {
+      id: packet.messageId,
+      chatId: groupThread.id,
+      sender: 'peer',
+      senderName: packet.fromName || packet.fromHandle || packet.fromFriendCode,
+      senderFriendCode: packet.fromFriendCode,
+      content: decodedContent,
+      timestamp: packet.timestamp,
+      signature: packet.signature,
+      signatureVerified: isVerified,
+      e2eEncrypted,
+      attachment: decodedAttachment,
+    };
+
+    await session.saveMessage(incomingMsg, updatedGroup);
+    const updatedChats = await session.listChats();
+
+    batch(() => {
+      setChats(updatedChats);
+      if (selectedChatId() === groupThread.id) {
+        setMessages((prev) =>
+          prev.some((m) => m.id === incomingMsg.id) ? prev : [...prev, incomingMsg]
+        );
+      } else {
+        showToast('info', `${groupThread.peerName}: ${packet.fromName}`);
+      }
+    });
+    await refreshStorageEstimate();
+    return;
+  }
+
+  let decodedContent = packet.content ?? '';
+  let decodedAttachment = packet.attachment;
+  let e2eEncrypted = false;
+
+  if (packet.encryptedPayload && packet.fromEncryptionPublicJwk) {
+    try {
+      const sharedKey = await derivePeerSharedKey(
+        identity.encryptionPrivateJwk,
+        packet.fromEncryptionPublicJwk
+      );
+      const decrypted = await decryptJsonWithVaultKey<
+        string | { content?: string; attachment?: ChatAttachment }
+      >(packet.encryptedPayload, sharedKey);
+
+      if (typeof decrypted === 'string') {
+        decodedContent = decrypted;
+      } else {
+        decodedContent = decrypted.content ?? '';
+        decodedAttachment = decrypted.attachment ?? decodedAttachment;
+      }
+      e2eEncrypted = true;
+    } catch {
+      decodedContent = '[Unable to decrypt message]';
+    }
+  }
+
+  // If this is a blind encrypted-drop attachment, fetch, verify SHA-256, decrypt, and DELETE from relay
+  if (
+    decodedAttachment &&
+    decodedAttachment.transport === 'encrypted-drop' &&
+    decodedAttachment.dropId &&
+    decodedAttachment.keyBase64 &&
+    decodedAttachment.ivBase64 &&
+    !decodedAttachment.dataBase64
+  ) {
+    try {
+      const dropUrl = getBlobEndpointUrl(decodedAttachment.dropId);
+      const res = await fetch(dropUrl);
+      if (res.ok) {
+        const ciphertext = new Uint8Array(await res.arrayBuffer());
+        const plainBytes = await decryptFileBytes(
+          ciphertext,
+          decodedAttachment.keyBase64,
+          decodedAttachment.ivBase64,
+          decodedAttachment.sha256
+        );
+        decodedAttachment = {
+          ...decodedAttachment,
+          dataBase64: bytesToBase64(plainBytes),
+          dropId: undefined,
+          keyBase64: undefined,
+          ivBase64: undefined,
+        };
+        // Immediately delete blind ciphertext blob from server after successful download
+        void fetch(dropUrl, { method: 'DELETE' }).catch(() => {});
+      }
+    } catch {
+      showToast('error', `Could not download encrypted file ${decodedAttachment.fileName}`);
+    }
+  }
+
+  const isVerified = await verifyMessageSignature(
+    decodedContent,
+    packet.timestamp,
+    packet.signature,
+    packet.fromSigningPublicJwk
+  );
+
+  await saveIncomingAttachmentMessage({
+    messageId: packet.messageId,
+    fromFriendCode: packet.fromFriendCode,
+    fromName: packet.fromName,
+    fromHandle: packet.fromHandle,
+    fromAvatarColor: packet.fromAvatarColor,
+    fromEncryptionPublicJwk: packet.fromEncryptionPublicJwk,
+    timestamp: packet.timestamp,
+    content: decodedContent,
+    signature: packet.signature,
+    signatureVerified: isVerified,
+    e2eEncrypted,
+    attachment: decodedAttachment,
+  });
+}
+
+/**
+ * Hybrid encrypted file sender:
+ *  1. Encrypts the file client-side with a fresh random AES-256-GCM key.
+ *  2. If recipient is online, attempts direct P2P WebRTC DataChannel streaming first (zero server storage).
+ *  3. If offline (or P2P fails), uploads blind ciphertext to `/blob/:dropId` (auto-deleted on download / 7d TTL)
+ *     and sends the decryption key inside the E2E-encrypted chat message.
+ */
+export async function sendFileAttachmentAction(file: File) {
+  const session = activeDbSession;
+  const identity = activeIdentity();
+  const chat = selectedChat();
+  if (!session || !identity || !chat) return;
+
+  if (file.size === 0) {
+    showToast('error', 'Cannot send an empty file.');
+    return;
+  }
+  if (file.size > 15 * 1024 * 1024) {
+    showToast('error', 'File exceeds 15 MB limit.');
+    return;
+  }
+
+  const plainBytes = new Uint8Array(await file.arrayBuffer());
+  const encrypted = await encryptFileBytes(plainBytes);
+  const now = Date.now();
+  const messageId = `msg_${bytesToHex(randomBytes(6))}`;
+  const mimeType = file.type || 'application/octet-stream';
+
+  const isGroup = Boolean(chat.isGroup && chat.groupId && chat.groupKeyBase64);
+  const lookup = isGroup ? null : await liveMessenger.lookupPeerKeys(chat.peerFriendCode);
+  const peerEncKey = isGroup
+    ? undefined
+    : lookup?.encryptionPublicJwk ?? chat.peerEncryptionPublicJwk ?? undefined;
+  let transport: 'p2p' | 'encrypted-drop' = 'encrypted-drop';
+  let deliveredViaP2p = false;
+
+  // Step 1: Try direct P2P WebRTC DataChannel if 1-to-1 recipient is online
+  if (!isGroup && lookup?.online) {
+    const roomCode = `F${bytesToHex(randomBytes(5)).toUpperCase()}`;
+    const offerSent = liveMessenger.sendFileOffer(chat.peerFriendCode, roomCode, {
+      messageId,
+      fileId: encrypted.fileId,
+      fileName: file.name,
+      mimeType,
+      sizeBytes: file.size,
+      sha256: encrypted.sha256,
+      keyBase64: encrypted.keyBase64,
+      ivBase64: encrypted.ivBase64,
+      fromName: identity.displayName,
+      fromHandle: identity.handle,
+      fromAvatarColor: identity.avatarColor,
+      fromFriendCode: identity.friendCode,
+      timestamp: now,
+    });
+
+    if (offerSent) {
+      showToast('info', `Sending ${file.name} directly P2P...`);
+      try {
+        const useStun =
+          typeof window !== 'undefined' && window.location.protocol === 'https:';
+        await new Promise<void>((resolve, reject) => {
+          let settled = false;
+          const timer = setTimeout(() => {
+            if (!settled) {
+              settled = true;
+              reject(new Error('P2P timeout'));
+            }
+          }, 8000);
+
+          void startSignaledSenderSession({
+            pairingCode: roomCode,
+            encryptedBytes: encrypted.ciphertext,
+            fileName: file.name,
+            usePublicStun: useStun,
+            onProgress: (snap) => {
+              if (snap.phase === 'completed' && !settled) {
+                settled = true;
+                clearTimeout(timer);
+                resolve();
+              } else if (snap.phase === 'error' && !settled) {
+                settled = true;
+                clearTimeout(timer);
+                reject(new Error(snap.error || 'P2P transfer failed'));
+              }
+            },
+          }).catch((err) => {
+            if (!settled) {
+              settled = true;
+              clearTimeout(timer);
+              reject(err);
+            }
+          });
+        });
+
+        deliveredViaP2p = true;
+        transport = 'p2p';
+      } catch {
+        // Fall through cleanly to blind encrypted drop
+        deliveredViaP2p = false;
+      }
+    }
+  }
+
+  // Step 2: Fallback to blind encrypted temporary drop if offline or P2P failed
+  let remoteAttachment: ChatAttachment | undefined;
+  if (!deliveredViaP2p) {
+    const dropId = `drop_${bytesToHex(randomBytes(10))}`;
+    const authTimestamp = Date.now();
+    const authSignature = await signBlobUpload(
+      dropId,
+      authTimestamp,
+      identity.signingPrivateJwk
+    );
+    const putRes = await fetch(getBlobEndpointUrl(dropId), {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'X-Auth-Code': identity.friendCode,
+        'X-Auth-Timestamp': String(authTimestamp),
+        'X-Auth-Signature': authSignature,
+      },
+      body: toArrayBuffer(encrypted.ciphertext),
+    });
+
+    if (!putRes.ok) {
+      const errText = await putRes.text().catch(() => '');
+      throw new Error(
+        errText || `Encrypted upload failed (HTTP ${putRes.status}).`
+      );
+    }
+
+    transport = 'encrypted-drop';
+    remoteAttachment = {
+      fileId: encrypted.fileId,
+      fileName: file.name,
+      mimeType,
+      sizeBytes: file.size,
+      sha256: encrypted.sha256,
+      transport: 'encrypted-drop',
+      dropId,
+      keyBase64: encrypted.keyBase64,
+      ivBase64: encrypted.ivBase64,
+    };
+  }
+
+  const localMsg: ChatMessage = {
+    id: messageId,
+    chatId: chat.id,
+    sender: 'self',
+    content: '',
+    timestamp: now,
+    e2eEncrypted: true,
+    attachment: {
+      fileId: encrypted.fileId,
+      fileName: file.name,
+      mimeType,
+      sizeBytes: file.size,
+      sha256: encrypted.sha256,
+      transport,
+      dataBase64: bytesToBase64(plainBytes),
+    },
+  };
+
+  const updatedChat: ChatThread = {
+    ...chat,
+    peerEncryptionPublicJwk: peerEncKey ?? chat.peerEncryptionPublicJwk,
+    lastMessagePreview: `📎 ${file.name}`,
+    updatedAt: now,
+  };
+
+  await session.saveMessage(localMsg, updatedChat);
+  const updatedChats = await session.listChats();
+
+  batch(() => {
+    setMessages((prev) => [...prev, localMsg]);
+    setChats(updatedChats);
+  });
+
+  if (!deliveredViaP2p && remoteAttachment) {
+    const signature = await signMessageContent('', now, identity.signingPrivateJwk);
+    let encryptedPayload: Awaited<ReturnType<typeof encryptJsonWithVaultKey>> | undefined;
+
+    if (isGroup && chat.groupKeyBase64 && chat.groupId && chat.groupMembers) {
+      const groupCryptoKey = await importVaultKey(base64ToBytes(chat.groupKeyBase64));
+      encryptedPayload = await encryptJsonWithVaultKey(
+        { content: '', attachment: remoteAttachment },
+        groupCryptoKey
+      );
+      const ownNorm = normalizeFriendCode(identity.friendCode);
+      for (const member of chat.groupMembers) {
+        if (normalizeFriendCode(member.friendCode) === ownNorm) continue;
+        liveMessenger.send({
+          type: 'group-message',
+          messageId,
+          groupId: chat.groupId,
+          toFriendCode: member.friendCode,
+          fromFriendCode: identity.friendCode,
+          fromName: identity.displayName,
+          fromHandle: identity.handle,
+          fromAvatarColor: identity.avatarColor,
+          fromSigningPublicJwk: identity.signingPublicJwk,
+          fromEncryptionPublicJwk: identity.encryptionPublicJwk,
+          encryptedPayload,
+          timestamp: now,
+          signature,
+        });
+      }
+      showToast('success', `Encrypted & sent ${file.name} to group`);
+    } else {
+      if (peerEncKey) {
+        const sharedKey = await derivePeerSharedKey(
+          identity.encryptionPrivateJwk,
+          peerEncKey
+        );
+        encryptedPayload = await encryptJsonWithVaultKey(
+          { content: '', attachment: remoteAttachment },
+          sharedKey
+        );
+      }
+
+      liveMessenger.send({
+        type: 'chat-message',
+        messageId,
+        toFriendCode: chat.peerFriendCode,
+        fromFriendCode: identity.friendCode,
+        fromName: identity.displayName,
+        fromHandle: identity.handle,
+        fromAvatarColor: identity.avatarColor,
+        fromSigningPublicJwk: identity.signingPublicJwk,
+        fromEncryptionPublicJwk: identity.encryptionPublicJwk,
+        content: encryptedPayload ? undefined : '',
+        encryptedPayload,
+        attachment: encryptedPayload ? undefined : remoteAttachment,
+        timestamp: now,
+        signature,
+      });
+      showToast('success', `Encrypted & queued ${file.name} for delivery`);
+    }
+  } else {
+    showToast('success', `Sent ${file.name} directly via P2P`);
+  }
+
+  await refreshStorageEstimate();
+}
+
+export async function sendChatMessageAction(
+  content: string,
+  sender: 'self' | 'peer' = 'self'
+) {
+  const session = activeDbSession;
+  const identity = activeIdentity();
+  const chat = selectedChat();
+  if (!session || !identity || !chat) return;
+
+  const trimmed = content.trim();
+  if (!trimmed) return;
+
+  const now = Date.now();
+  let signature: string | undefined;
+  let encryptedPayload: Awaited<ReturnType<typeof encryptJsonWithVaultKey>> | undefined;
+  let e2eEncrypted = false;
+
+  let peerEncKey = chat.peerEncryptionPublicJwk;
+
+  if (sender === 'self') {
+    signature = await signMessageContent(trimmed, now, identity.signingPrivateJwk);
+
+    // Group chat: encrypt once with shared Group AES-GCM Key
+    if (chat.isGroup && chat.groupKeyBase64) {
+      const groupCryptoKey = await importVaultKey(base64ToBytes(chat.groupKeyBase64));
+      encryptedPayload = await encryptJsonWithVaultKey(trimmed, groupCryptoKey);
+      e2eEncrypted = true;
+    } else {
+      // Fetch recipient's public ECDH key from the relay before message #1 so it's E2E encrypted immediately
+      if (!peerEncKey) {
+        const lookedUp = await liveMessenger.lookupPeerKeys(chat.peerFriendCode);
+        if (lookedUp?.encryptionPublicJwk) {
+          peerEncKey = lookedUp.encryptionPublicJwk;
+        }
+      }
+
+      if (peerEncKey) {
+        const sharedKey = await derivePeerSharedKey(
+          identity.encryptionPrivateJwk,
+          peerEncKey
+        );
+        encryptedPayload = await encryptJsonWithVaultKey(trimmed, sharedKey);
+        e2eEncrypted = true;
+      }
+    }
+  }
+
+  const msg: ChatMessage = {
+    id: `msg_${bytesToHex(randomBytes(6))}`,
+    chatId: chat.id,
+    sender,
+    senderName: sender === 'self' ? identity.displayName : undefined,
+    senderFriendCode: sender === 'self' ? identity.friendCode : undefined,
+    content: trimmed,
+    timestamp: now,
+    signature,
+    signatureVerified: sender === 'self' ? true : undefined,
+    e2eEncrypted,
+  };
+
+  const updatedChat: ChatThread = {
+    ...chat,
+    peerEncryptionPublicJwk: peerEncKey ?? chat.peerEncryptionPublicJwk,
+    lastMessagePreview: trimmed,
+    updatedAt: now,
+  };
+
+  await session.saveMessage(msg, updatedChat);
+  const updatedChats = await session.listChats();
+
+  batch(() => {
+    setMessages((prev) => [...prev, msg]);
+    setChats(updatedChats);
+  });
+
+  if (sender === 'self' && signature) {
+    if (chat.isGroup && chat.groupId && chat.groupMembers) {
+      const ownNorm = normalizeFriendCode(identity.friendCode);
+      for (const member of chat.groupMembers) {
+        if (normalizeFriendCode(member.friendCode) === ownNorm) continue;
+        liveMessenger.send({
+          type: 'group-message',
+          messageId: msg.id,
+          groupId: chat.groupId,
+          toFriendCode: member.friendCode,
+          fromFriendCode: identity.friendCode,
+          fromName: identity.displayName,
+          fromHandle: identity.handle,
+          fromAvatarColor: identity.avatarColor,
+          fromSigningPublicJwk: identity.signingPublicJwk,
+          fromEncryptionPublicJwk: identity.encryptionPublicJwk,
+          content: encryptedPayload ? undefined : trimmed,
+          encryptedPayload,
+          timestamp: now,
+          signature,
+        });
+      }
+    } else {
+      liveMessenger.send({
+        type: 'chat-message',
+        messageId: msg.id,
+        toFriendCode: chat.peerFriendCode,
+        fromFriendCode: identity.friendCode,
+        fromName: identity.displayName,
+        fromHandle: identity.handle,
+        fromAvatarColor: identity.avatarColor,
+        fromSigningPublicJwk: identity.signingPublicJwk,
+        fromEncryptionPublicJwk: identity.encryptionPublicJwk,
+        content: encryptedPayload ? undefined : trimmed,
+        encryptedPayload,
+        timestamp: now,
+        signature,
+      });
+    }
+
+    // Mirror outgoing message live to any other open device running this same account
+    void deriveSelfSyncKey(identity).then(async (selfKey) => {
+      const syncPayload = await encryptJsonWithVaultKey(
+        { chats: [updatedChat], messages: [msg] },
+        selfKey
+      );
+      liveMessenger.sendSelfSync('sync-message', syncPayload);
+    });
+  }
+
+  await refreshStorageEstimate();
+}
+
+export async function seedSampleChatsAction() {
+  const session = activeDbSession;
+  const identity = activeIdentity();
+  if (!session || !identity) return;
+
+  const result = await seedSampleChatsForSession(session, identity);
+  const updatedChats = await session.listChats();
+  const targetChatId = selectedChatId() ?? updatedChats[0]?.id ?? null;
+  const loadedMsgs = targetChatId
+    ? await session.listMessagesForChat(targetChatId, identity.signingPublicJwk)
+    : [];
+
+  batch(() => {
+    setChats(updatedChats);
+    setSelectedChatId(targetChatId);
+    setMessages(loadedMsgs);
+  });
+  await refreshStorageEstimate();
+  showToast(
+    'success',
+    `Seeded ${result.chatsCreated} chats (${result.messagesCreated} messages) into ${session.dbName}.`
+  );
+}
+
+export async function exportActiveAccountBackupAction(
+  passphrase: string
+): Promise<PreparedBackupArchive> {
+  if (!activeDbSession) {
+    throw new Error('Unlock and mount an account before creating a backup.');
+  }
+  const archive = await exportSessionToEncryptedArchive(activeDbSession, passphrase);
+  pushAuditEvent(
+    'BACKUP_EXPORT',
+    `Exported ${activeDbSession.dbName} (${archive.rawByteLength}B JSON -> ${archive.compressedByteLength}B gzip -> ${archive.encryptedBytes.byteLength}B AES-GCM .enc).`
+  );
+  return archive;
+}
+
+export async function restoreAccountBackupAction(
+  encryptedBytes: Uint8Array,
+  passphrase: string,
+  newPin?: string,
+  autoMount = true
+): Promise<RestoreAccountResult> {
+  const result = await restoreAccountFromEncryptedBytes(encryptedBytes, passphrase, {
+    newPin,
+    beforeOverwriteAccount: (incomingAccountId) => {
+      if (activeDbSession?.accountId === incomingAccountId) {
+        closeAndClearActiveAccount('Closing active DB prior to backup update');
+      }
+    },
+  });
+
+  await refreshRegistryList();
+  await refreshStorageEstimate();
+
+  pushAuditEvent(
+    'BACKUP_RESTORE',
+    `${result.mode === 'created' ? 'Created' : 'Updated'} isolated DB ${getProfileDbName(result.entry.accountId)} (${result.chatCount} chats, ${result.messageCount} messages).`
+  );
+
+  if (autoMount) {
+    if (newPin && newPin.trim().length > 0) {
+      // Mount directly using the newly configured PIN so user doesn't have to re-type it right away
+      closeAndClearActiveAccount('Mounting restored account');
+      const freshEntry = await getRegisteredAccount(result.entry.accountId);
+      if (freshEntry && freshEntry.wrappedVaultKey) {
+        const vault = await unwrapVaultKeyWithPin(
+          freshEntry.wrappedVaultKey,
+          newPin.trim()
+        );
+        const session = await ProfileDbSession.open(freshEntry.accountId, vault);
+        await mountUnlockedSession(freshEntry, session);
+      }
+    } else {
+      await selectOrPromptAccount(result.entry.accountId);
+    }
+  }
+
+  return result;
+}
+
+export async function updateActiveAccountPinAction(newPin: string | null) {
+  const session = activeDbSession;
+  const entry = activeRegistryEntry();
+  if (!session || !entry) {
+    throw new Error('No active unlocked account.');
+  }
+
+  const trimmed = newPin?.trim() ?? '';
+  if (trimmed.length === 0) {
+    // Remove PIN encryption at rest
+    await session.rekeyVaultEncryption(null);
+    const updatedEntry: AccountRegistryEntry = {
+      ...entry,
+      hasPin: false,
+      wrappedVaultKey: undefined,
+    };
+    await upsertRegisteredAccount(updatedEntry);
+    setActiveRegistryEntry(updatedEntry);
+    setIsVaultEncryptedAtRest(false);
+    await refreshRegistryList();
+    pushAuditEvent(
+      'PIN_REMOVED',
+      `Removed Profile PIN encryption on ${session.dbName}.`
+    );
+    showToast('info', 'Profile PIN removed.');
+    return;
+  }
+
+  // If already encrypted at rest, we can simply re-wrap the existing 32-byte vault key!
+  const existingRawKey = session.getRawVaultKeyCopy();
+  if (existingRawKey) {
+    const wrappedVaultKey = await wrapVaultKeyWithPin(existingRawKey, trimmed);
+    existingRawKey.fill(0);
+    const updatedEntry: AccountRegistryEntry = {
+      ...entry,
+      hasPin: true,
+      wrappedVaultKey,
+    };
+    await upsertRegisteredAccount(updatedEntry);
+    setActiveRegistryEntry(updatedEntry);
+    await refreshRegistryList();
+    pushAuditEvent('PIN_ROTATED', `Re-wrapped Vault Key with new PIN for ${session.dbName}.`);
+    showToast('success', 'Profile PIN updated.');
+    return;
+  }
+
+  // Transition unencrypted isolated DB -> AES-256-GCM PIN-encrypted isolated DB
+  const freshVault = await createVaultKey();
+  const wrappedVaultKey = await wrapVaultKeyWithPin(freshVault.rawBytes, trimmed);
+  await session.rekeyVaultEncryption(freshVault);
+
+  const updatedEntry: AccountRegistryEntry = {
+    ...entry,
+    hasPin: true,
+    wrappedVaultKey,
+  };
+  await upsertRegisteredAccount(updatedEntry);
+  setActiveRegistryEntry(updatedEntry);
+  setIsVaultEncryptedAtRest(true);
+  await refreshRegistryList();
+  pushAuditEvent(
+    'PIN_ENABLED',
+    `Encrypted all records in ${session.dbName} with PBKDF2 + AES-256-GCM.`
+  );
+  showToast('success', 'Profile PIN enabled — database encrypted at rest.');
+}
+
+export async function bindPasskeyToActiveAccountAction() {
+  const entry = activeRegistryEntry();
+  if (!entry) throw new Error('No active unlocked account.');
+
+  const binding = await registerLocalPasskey(
+    entry.accountId,
+    entry.displayName,
+    entry.handle
+  );
+
+  const updated: AccountRegistryEntry = {
+    ...entry,
+    hasPasskey: true,
+    passkeyBinding: binding,
+  };
+  await upsertRegisteredAccount(updated);
+  setActiveRegistryEntry(updated);
+  await refreshRegistryList();
+  pushAuditEvent(
+    'PASSKEY_BOUND',
+    `Bound WebAuthn Passkey to ${entry.handle} (${entry.accountId}).`
+  );
+  showToast('success', 'WebAuthn Passkey bound to this account!');
+}
+
+export async function verifyActiveAccountPasskeyTestAction() {
+  const entry = activeRegistryEntry();
+  if (!entry?.passkeyBinding) {
+    throw new Error('No Passkey is registered on this account.');
+  }
+  await authenticateLocalPasskey(entry.passkeyBinding);
+  pushAuditEvent(
+    'PASSKEY_TEST_OK',
+    `Verified live WebAuthn Passkey signature for ${entry.handle}.`
+  );
+  showToast('success', 'WebAuthn Passkey signature verified via Web Crypto API!');
+}
+
+export async function removePasskeyFromActiveAccountAction() {
+  const entry = activeRegistryEntry();
+  if (!entry) return;
+
+  const updated: AccountRegistryEntry = {
+    ...entry,
+    hasPasskey: false,
+    passkeyBinding: undefined,
+  };
+  await upsertRegisteredAccount(updated);
+  setActiveRegistryEntry(updated);
+  await refreshRegistryList();
+  pushAuditEvent('PASSKEY_REMOVED', `Removed WebAuthn Passkey binding for ${entry.handle}.`);
+  showToast('info', 'WebAuthn Passkey binding removed.');
+}
+
+export async function deleteAccountPermanentlyAction(accountId: string) {
+  if (activeDbSession?.accountId === accountId) {
+    closeAndClearActiveAccount('Deleting account database');
+  }
+  if (pendingUnlockAccount()?.accountId === accountId) {
+    setPendingUnlockAccount(null);
+  }
+
+  await deleteIsolatedProfileDatabase(accountId);
+  await removeRegisteredAccount(accountId);
+  const remaining = await refreshRegistryList();
+  await refreshStorageEstimate();
+
+  pushAuditEvent(
+    'DELETED_IDB',
+    `Deleted isolated IndexedDB ${getProfileDbName(accountId)} and removed registry entry.`
+  );
+  showToast('info', `Deleted ${getProfileDbName(accountId)}`);
+
+  if (!activeIdentity() && remaining.length > 0) {
+    await selectOrPromptAccount(remaining[0].accountId);
+  }
+}
+
+export {
+  accounts,
+  activeDbName,
+  activeIdentity,
+  activeRegistryEntry,
+  activeTab,
+  auditLog,
+  busy,
+  chats,
+  initialized,
+  isVaultEncryptedAtRest,
+  messages,
+  pendingUnlockAccount,
+  selectedChatId,
+  setActiveTab,
+  setPendingUnlockAccount,
+  setShowOnboardingModal,
+  showOnboardingModal,
+  storageState,
+  toastBanner,
+  webAuthnInfo,
+};

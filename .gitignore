@@ -1,0 +1,17 @@
+node_modules/
+dist/
+*.local
+.DS_Store
+
+# Env & secrets (keep .env.example)
+.env
+.env.*
+!.env.example
+
+# Cloudflare Wrangler
+.wrangler/
+worker/.dev.vars
+worker/.wrangler/
+
+# Logs
+*.log

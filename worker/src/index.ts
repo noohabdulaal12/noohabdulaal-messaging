@@ -1,0 +1,892 @@
+/**
+ * Cloudflare Worker + Durable Objects (WebSocket Hibernation API + SQLite) + Optional R2
+ * Hardened signaling, live E2E chat relay, and blind encrypted file drop for messaging.noohabdulaal.com.
+ */
+
+export interface Env {
+  RELAY_ROOM: DurableObjectNamespace;
+  /** Optional Cloudflare R2 bucket for larger offline encrypted file drops (up to 15 MB+). */
+  MEDIA_BUCKET?: R2Bucket;
+}
+
+const MAX_PACKET_BYTES = 64 * 1024;
+const OFFLINE_TTL_MS = 14 * 24 * 60 * 60 * 1000;
+const BLOB_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7-day auto-expiry for blind encrypted drops
+const MAX_SQLITE_BLOB_BYTES = 1_500_000; // ~1.5 MB ciphertext cap when R2 is not bound
+const MAX_R2_BLOB_BYTES = 15 * 1024 * 1024; // 15 MB ciphertext cap when R2 is bound
+const MAX_QUEUED_PER_CODE = 500;
+const RATE_LIMIT_WINDOW_MS = 10_000;
+const RATE_LIMIT_MAX_EVENTS = 60;
+
+const CORS_HEADERS: Record<string, string> = {
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Methods': 'GET, PUT, DELETE, OPTIONS',
+  'Access-Control-Allow-Headers': 'Content-Type, X-Auth-Code, X-Auth-Timestamp, X-Auth-Signature',
+};
+
+const BLOB_AUTH_MAX_SKEW_MS = 5 * 60 * 1000; // ±5 minutes
+
+async function verifyBlobPutSignature(
+  dropId: string,
+  timestampRaw: string,
+  signatureBase64: string,
+  signingPublicJwk: JsonWebKey
+): Promise<boolean> {
+  const ts = Number(timestampRaw);
+  if (!Number.isFinite(ts) || Math.abs(Date.now() - ts) > BLOB_AUTH_MAX_SKEW_MS) {
+    return false;
+  }
+  try {
+    const publicKey = await crypto.subtle.importKey(
+      'jwk',
+      signingPublicJwk,
+      { name: 'ECDSA', namedCurve: 'P-256' },
+      false,
+      ['verify']
+    );
+    const payload = new TextEncoder().encode(`blob-put:${dropId}:${ts}`);
+    const sigBytes = base64ToBytes(signatureBase64);
+    return await crypto.subtle.verify(
+      { name: 'ECDSA', hash: 'SHA-256' },
+      publicKey,
+      sigBytes,
+      payload
+    );
+  } catch {
+    return false;
+  }
+}
+
+function normalizeCode(raw: string): string {
+  return raw.replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
+}
+
+function isValidBlobId(id: string): boolean {
+  return /^[a-zA-Z0-9_-]{8,80}$/.test(id);
+}
+
+function safeSend(ws: WebSocket, payload: Record<string, unknown>) {
+  try {
+    ws.send(JSON.stringify(payload));
+  } catch {
+    // Ignore closed sockets
+  }
+}
+
+function base64ToBytes(base64: string): Uint8Array {
+  const binary = atob(base64);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    out[i] = binary.charCodeAt(i);
+  }
+  return out;
+}
+
+function bytesToHex(bytes: Uint8Array): string {
+  let hex = '';
+  for (let i = 0; i < bytes.length; i++) {
+    hex += bytes[i].toString(16).padStart(2, '0');
+  }
+  return hex;
+}
+
+function randomHex(byteLength: number): string {
+  const buf = new Uint8Array(byteLength);
+  crypto.getRandomValues(buf);
+  return bytesToHex(buf);
+}
+
+async function computePublicKeyThumbprint(jwk: JsonWebKey): Promise<string> {
+  const key = await crypto.subtle.importKey(
+    'jwk',
+    jwk,
+    { name: 'ECDSA', namedCurve: 'P-256' },
+    true,
+    ['verify']
+  );
+  const spki = await crypto.subtle.exportKey('spki', key);
+  const digest = await crypto.subtle.digest('SHA-256', spki);
+  return bytesToHex(new Uint8Array(digest));
+}
+
+async function verifyChallengeSignature(
+  normalizedCode: string,
+  nonce: string,
+  signatureBase64: string,
+  signingPublicJwk: JsonWebKey
+): Promise<boolean> {
+  try {
+    const publicKey = await crypto.subtle.importKey(
+      'jwk',
+      signingPublicJwk,
+      { name: 'ECDSA', namedCurve: 'P-256' },
+      false,
+      ['verify']
+    );
+    const payload = new TextEncoder().encode(`auth:${normalizedCode}:${nonce}`);
+    const sigBytes = base64ToBytes(signatureBase64);
+    return await crypto.subtle.verify(
+      { name: 'ECDSA', hash: 'SHA-256' },
+      publicKey,
+      sigBytes,
+      payload
+    );
+  } catch {
+    return false;
+  }
+}
+
+export default {
+  async fetch(request: Request, env: Env): Promise<Response> {
+    const url = new URL(request.url);
+
+    if (request.method === 'OPTIONS') {
+      return new Response(null, { status: 204, headers: CORS_HEADERS });
+    }
+
+    if (url.pathname === '/health') {
+      return new Response(
+        JSON.stringify({
+          status: 'ok',
+          service: 'messaging-relay',
+          domain: 'messaging.noohabdulaal.com',
+          offlineQueue: true,
+          challengeAuth: true,
+          encryptedDrops: env.MEDIA_BUCKET ? 'r2' : 'sqlite',
+        }),
+        {
+          headers: {
+            'Content-Type': 'application/json',
+            ...CORS_HEADERS,
+          },
+        }
+      );
+    }
+
+    // --- Blind Encrypted Temporary File Drop Endpoints (/blob/:id) ---
+    if (url.pathname.startsWith('/blob/')) {
+      const dropId = url.pathname.slice('/blob/'.length);
+      if (!isValidBlobId(dropId)) {
+        return new Response('Invalid blob ID', { status: 400, headers: CORS_HEADERS });
+      }
+
+      // Prefer Cloudflare R2 if configured
+      if (env.MEDIA_BUCKET) {
+        if (request.method === 'PUT') {
+          const id = env.RELAY_ROOM.idFromName('global-hub');
+          const stub = env.RELAY_ROOM.get(id);
+          const authCheck = await stub.fetch(
+            new Request(`https://internal/verify-blob-auth/${dropId}`, {
+              method: 'POST',
+              headers: request.headers,
+            })
+          );
+          if (!authCheck.ok) {
+            return new Response('Unauthorized blob upload', {
+              status: 401,
+              headers: CORS_HEADERS,
+            });
+          }
+
+          const data = await request.arrayBuffer();
+          if (data.byteLength <= 0 || data.byteLength > MAX_R2_BLOB_BYTES) {
+            return new Response('Encrypted file exceeds 15 MB limit', {
+              status: 413,
+              headers: CORS_HEADERS,
+            });
+          }
+          await env.MEDIA_BUCKET.put(dropId, data, {
+            httpMetadata: { contentType: 'application/octet-stream' },
+            customMetadata: { expiresAt: String(Date.now() + BLOB_TTL_MS) },
+          });
+          return new Response(JSON.stringify({ ok: true, dropId }), {
+            headers: { 'Content-Type': 'application/json', ...CORS_HEADERS },
+          });
+        }
+
+        if (request.method === 'GET') {
+          const obj = await env.MEDIA_BUCKET.get(dropId);
+          if (!obj) {
+            return new Response('Not found', { status: 404, headers: CORS_HEADERS });
+          }
+          return new Response(obj.body, {
+            headers: { 'Content-Type': 'application/octet-stream', ...CORS_HEADERS },
+          });
+        }
+
+        if (request.method === 'DELETE') {
+          await env.MEDIA_BUCKET.delete(dropId);
+          return new Response(JSON.stringify({ ok: true }), {
+            headers: { 'Content-Type': 'application/json', ...CORS_HEADERS },
+          });
+        }
+
+        return new Response('Method not allowed', { status: 405, headers: CORS_HEADERS });
+      }
+
+      // Fallback: store small blind ciphertext blobs in Durable Object SQLite (zero extra setup)
+      const id = env.RELAY_ROOM.idFromName('global-hub');
+      const stub = env.RELAY_ROOM.get(id);
+      return stub.fetch(request);
+    }
+
+    if (request.headers.get('Upgrade')?.toLowerCase() === 'websocket') {
+      const id = env.RELAY_ROOM.idFromName('global-hub');
+      const stub = env.RELAY_ROOM.get(id);
+      return stub.fetch(request);
+    }
+
+    return new Response('Messaging WebSocket Relay (messaging.noohabdulaal.com)\n', {
+      status: 200,
+    });
+  },
+};
+
+type SocketMeta = {
+  roomCode?: string;
+  roomRole?: 'host' | 'guest';
+  chatCode?: string;
+  pendingCode?: string;
+  pendingNonce?: string;
+  pendingSigningJwk?: JsonWebKey;
+  pendingEncryptionJwk?: JsonWebKey;
+  rateWindowStart?: number;
+  rateCount?: number;
+};
+
+export class RelayRoom implements DurableObject {
+  private ctx: DurableObjectState;
+  private schemaReady = false;
+
+  constructor(ctx: DurableObjectState) {
+    this.ctx = ctx;
+  }
+
+  private ensureSchema() {
+    if (this.schemaReady) return;
+    this.ctx.storage.sql.exec(`
+      CREATE TABLE IF NOT EXISTS offline_messages (
+        id TEXT PRIMARY KEY,
+        to_code TEXT NOT NULL,
+        packet_json TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_offline_to_code
+        ON offline_messages (to_code, created_at);
+
+      CREATE TABLE IF NOT EXISTS code_owners (
+        code TEXT PRIMARY KEY,
+        thumbprint TEXT NOT NULL,
+        signing_jwk TEXT NOT NULL,
+        encryption_jwk TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS encrypted_blobs (
+        id TEXT PRIMARY KEY,
+        data BLOB NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+    `);
+    this.schemaReady = true;
+  }
+
+  private pruneExpired() {
+    this.ensureSchema();
+    const now = Date.now();
+    this.ctx.storage.sql.exec(
+      `DELETE FROM offline_messages WHERE created_at < ?`,
+      now - OFFLINE_TTL_MS
+    );
+    this.ctx.storage.sql.exec(
+      `DELETE FROM encrypted_blobs WHERE created_at < ?`,
+      now - BLOB_TTL_MS
+    );
+  }
+
+  private getCodeOwner(code: string): {
+    thumbprint: string;
+    signingJwk: JsonWebKey;
+    encryptionJwk: JsonWebKey;
+  } | null {
+    this.ensureSchema();
+    const rows = this.ctx.storage.sql
+      .exec<{
+        thumbprint: string;
+        signing_jwk: string;
+        encryption_jwk: string;
+      }>(
+        `SELECT thumbprint, signing_jwk, encryption_jwk FROM code_owners WHERE code = ?`,
+        code
+      )
+      .toArray();
+    const row = rows[0];
+    if (!row) return null;
+    try {
+      return {
+        thumbprint: row.thumbprint,
+        signingJwk: JSON.parse(row.signing_jwk) as JsonWebKey,
+        encryptionJwk: JSON.parse(row.encryption_jwk) as JsonWebKey,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  private saveCodeOwner(
+    code: string,
+    thumbprint: string,
+    signingJwk: JsonWebKey,
+    encryptionJwk: JsonWebKey
+  ) {
+    this.ensureSchema();
+    this.ctx.storage.sql.exec(
+      `INSERT INTO code_owners (code, thumbprint, signing_jwk, encryption_jwk, updated_at)
+       VALUES (?, ?, ?, ?, ?)
+       ON CONFLICT(code) DO UPDATE SET
+         encryption_jwk = excluded.encryption_jwk,
+         updated_at = excluded.updated_at`,
+      code,
+      thumbprint,
+      JSON.stringify(signingJwk),
+      JSON.stringify(encryptionJwk),
+      Date.now()
+    );
+  }
+
+  private queueOfflineMessage(toCode: string, messageId: string, packet: unknown) {
+    this.pruneExpired();
+
+    const countRows = this.ctx.storage.sql
+      .exec<{ cnt: number }>(
+        `SELECT COUNT(*) AS cnt FROM offline_messages WHERE to_code = ?`,
+        toCode
+      )
+      .toArray();
+    const currentCount = countRows[0]?.cnt ?? 0;
+
+    if (currentCount >= MAX_QUEUED_PER_CODE) {
+      const toDelete = currentCount - MAX_QUEUED_PER_CODE + 1;
+      this.ctx.storage.sql.exec(
+        `DELETE FROM offline_messages WHERE id IN (
+          SELECT id FROM offline_messages
+          WHERE to_code = ?
+          ORDER BY created_at ASC
+          LIMIT ?
+        )`,
+        toCode,
+        toDelete
+      );
+    }
+
+    this.ctx.storage.sql.exec(
+      `INSERT OR IGNORE INTO offline_messages (id, to_code, packet_json, created_at)
+       VALUES (?, ?, ?, ?)`,
+      messageId,
+      toCode,
+      JSON.stringify(packet),
+      Date.now()
+    );
+  }
+
+  private flushOfflineMessages(ws: WebSocket, code: string) {
+    this.pruneExpired();
+    const rows = this.ctx.storage.sql
+      .exec<{ id: string; packet_json: string }>(
+        `SELECT id, packet_json FROM offline_messages
+         WHERE to_code = ?
+         ORDER BY created_at ASC`,
+        code
+      )
+      .toArray();
+
+    for (const row of rows) {
+      try {
+        const packet = JSON.parse(row.packet_json) as unknown;
+        safeSend(ws, { type: 'chat-message', packet, offline: true });
+      } catch {
+        this.ctx.storage.sql.exec(`DELETE FROM offline_messages WHERE id = ?`, row.id);
+      }
+    }
+  }
+
+  private acknowledgeMessage(code: string, messageId: string) {
+    this.ensureSchema();
+    this.ctx.storage.sql.exec(
+      `DELETE FROM offline_messages WHERE id = ? AND to_code = ?`,
+      messageId,
+      code
+    );
+  }
+
+  private async verifyBlobAuthFromRequest(
+    request: Request,
+    dropId: string
+  ): Promise<boolean> {
+    const code = normalizeCode(request.headers.get('X-Auth-Code') ?? '');
+    const ts = request.headers.get('X-Auth-Timestamp') ?? '';
+    const sig = request.headers.get('X-Auth-Signature') ?? '';
+    if (!code || !ts || !sig) return false;
+    const owner = this.getCodeOwner(code);
+    if (!owner) return false;
+    return verifyBlobPutSignature(dropId, ts, sig, owner.signingJwk);
+  }
+
+  private async handleBlobRequest(request: Request, dropId: string): Promise<Response> {
+    this.pruneExpired();
+
+    if (request.method === 'PUT') {
+      const authorized = await this.verifyBlobAuthFromRequest(request, dropId);
+      if (!authorized) {
+        return new Response('Unauthorized blob upload', {
+          status: 401,
+          headers: CORS_HEADERS,
+        });
+      }
+
+      const data = await request.arrayBuffer();
+      if (data.byteLength <= 0 || data.byteLength > MAX_SQLITE_BLOB_BYTES) {
+        return new Response(
+          'Encrypted drop exceeds 1.5 MB SQLite limit (bind Cloudflare R2 for up to 15 MB).',
+          { status: 413, headers: CORS_HEADERS }
+        );
+      }
+      this.ctx.storage.sql.exec(
+        `INSERT OR REPLACE INTO encrypted_blobs (id, data, created_at) VALUES (?, ?, ?)`,
+        dropId,
+        new Uint8Array(data),
+        Date.now()
+      );
+      return new Response(JSON.stringify({ ok: true, dropId }), {
+        headers: { 'Content-Type': 'application/json', ...CORS_HEADERS },
+      });
+    }
+
+    if (request.method === 'GET') {
+      const rows = this.ctx.storage.sql
+        .exec<{ data: ArrayBuffer }>(
+          `SELECT data FROM encrypted_blobs WHERE id = ?`,
+          dropId
+        )
+        .toArray();
+      if (!rows[0]) {
+        return new Response('Not found', { status: 404, headers: CORS_HEADERS });
+      }
+      return new Response(rows[0].data, {
+        headers: { 'Content-Type': 'application/octet-stream', ...CORS_HEADERS },
+      });
+    }
+
+    if (request.method === 'DELETE') {
+      this.ctx.storage.sql.exec(`DELETE FROM encrypted_blobs WHERE id = ?`, dropId);
+      return new Response(JSON.stringify({ ok: true }), {
+        headers: { 'Content-Type': 'application/json', ...CORS_HEADERS },
+      });
+    }
+
+    return new Response('Method not allowed', { status: 405, headers: CORS_HEADERS });
+  }
+
+  async fetch(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+    if (url.pathname.startsWith('/verify-blob-auth/')) {
+      const dropId = url.pathname.slice('/verify-blob-auth/'.length);
+      const ok = await this.verifyBlobAuthFromRequest(request, dropId);
+      return new Response(ok ? 'ok' : 'unauthorized', { status: ok ? 200 : 401 });
+    }
+    if (url.pathname.startsWith('/blob/')) {
+      const dropId = url.pathname.slice('/blob/'.length);
+      return this.handleBlobRequest(request, dropId);
+    }
+
+    if (request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') {
+      return new Response('Expected WebSocket upgrade', { status: 426 });
+    }
+
+    const pair = new WebSocketPair();
+    const [client, server] = Object.values(pair);
+
+    this.ctx.acceptWebSocket(server);
+    server.serializeAttachment({} satisfies SocketMeta);
+    safeSend(server, { type: 'welcome', serverTime: Date.now() });
+
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  private getMeta(ws: WebSocket): SocketMeta {
+    return (ws.deserializeAttachment() as SocketMeta | null) ?? {};
+  }
+
+  private setMeta(ws: WebSocket, meta: SocketMeta) {
+    ws.serializeAttachment(meta);
+  }
+
+  private checkRateLimit(ws: WebSocket): boolean {
+    const now = Date.now();
+    const meta = this.getMeta(ws);
+    if (!meta.rateWindowStart || now - meta.rateWindowStart > RATE_LIMIT_WINDOW_MS) {
+      this.setMeta(ws, { ...meta, rateWindowStart: now, rateCount: 1 });
+      return true;
+    }
+    const next = (meta.rateCount ?? 0) + 1;
+    if (next > RATE_LIMIT_MAX_EVENTS) {
+      safeSend(ws, { type: 'error', message: 'Rate limit exceeded. Slow down.' });
+      return false;
+    }
+    this.setMeta(ws, { ...meta, rateCount: next });
+    return true;
+  }
+
+  private leaveRoom(ws: WebSocket) {
+    const meta = this.getMeta(ws);
+    if (!meta.roomCode) return;
+
+    const code = meta.roomCode;
+    const role = meta.roomRole;
+    this.setMeta(ws, { ...meta, roomCode: undefined, roomRole: undefined });
+
+    for (const peer of this.ctx.getWebSockets()) {
+      if (peer === ws) continue;
+      const pm = this.getMeta(peer);
+      if (pm.roomCode === code) {
+        if (role === 'host') {
+          this.setMeta(peer, { ...pm, roomCode: undefined, roomRole: undefined });
+        }
+        safeSend(peer, { type: 'peer-left', code });
+      }
+    }
+  }
+
+  async webSocketMessage(ws: WebSocket, rawMessage: string | ArrayBuffer) {
+    if (!this.checkRateLimit(ws)) return;
+
+    const text =
+      typeof rawMessage === 'string'
+        ? rawMessage
+        : new TextDecoder().decode(rawMessage);
+
+    if (text.length > MAX_PACKET_BYTES) {
+      safeSend(ws, { type: 'error', message: 'Packet exceeds 64 KB limit.' });
+      return;
+    }
+
+    let msg: Record<string, unknown>;
+    try {
+      msg = JSON.parse(text) as Record<string, unknown>;
+    } catch {
+      safeSend(ws, { type: 'error', message: 'Invalid JSON packet.' });
+      return;
+    }
+
+    const type = msg.type;
+
+    if (type === 'ping') {
+      safeSend(ws, { type: 'pong' });
+      return;
+    }
+
+    if (type === 'chat-auth-request') {
+      const code = normalizeCode(String(msg.code ?? ''));
+      const signingPublicJwk = msg.signingPublicJwk as JsonWebKey | undefined;
+      const encryptionPublicJwk = msg.encryptionPublicJwk as JsonWebKey | undefined;
+
+      if (code.length < 3 || code.length > 24 || !signingPublicJwk || !encryptionPublicJwk) {
+        safeSend(ws, { type: 'error', message: 'Invalid auth request payload.' });
+        return;
+      }
+
+      const nonce = randomHex(32);
+      const meta = this.getMeta(ws);
+      this.setMeta(ws, {
+        ...meta,
+        pendingCode: code,
+        pendingNonce: nonce,
+        pendingSigningJwk: signingPublicJwk,
+        pendingEncryptionJwk: encryptionPublicJwk,
+      });
+
+      safeSend(ws, { type: 'chat-challenge', code, nonce });
+      return;
+    }
+
+    if (type === 'chat-auth-response') {
+      const meta = this.getMeta(ws);
+      const code = normalizeCode(String(msg.code ?? ''));
+      const signature = String(msg.signature ?? '');
+
+      if (
+        !meta.pendingCode ||
+        !meta.pendingNonce ||
+        !meta.pendingSigningJwk ||
+        !meta.pendingEncryptionJwk ||
+        meta.pendingCode !== code
+      ) {
+        safeSend(ws, { type: 'error', message: 'No pending authentication challenge.' });
+        return;
+      }
+
+      const valid = await verifyChallengeSignature(
+        code,
+        meta.pendingNonce,
+        signature,
+        meta.pendingSigningJwk
+      );
+
+      if (!valid) {
+        this.setMeta(ws, {
+          ...meta,
+          pendingCode: undefined,
+          pendingNonce: undefined,
+          pendingSigningJwk: undefined,
+          pendingEncryptionJwk: undefined,
+        });
+        safeSend(ws, { type: 'error', message: 'Friend-code authentication failed.' });
+        return;
+      }
+
+      let thumbprint: string;
+      try {
+        thumbprint = await computePublicKeyThumbprint(meta.pendingSigningJwk);
+      } catch {
+        safeSend(ws, { type: 'error', message: 'Invalid signing public key.' });
+        return;
+      }
+
+      const existingOwner = this.getCodeOwner(code);
+      if (existingOwner && existingOwner.thumbprint !== thumbprint) {
+        this.setMeta(ws, {
+          ...meta,
+          pendingCode: undefined,
+          pendingNonce: undefined,
+          pendingSigningJwk: undefined,
+          pendingEncryptionJwk: undefined,
+        });
+        safeSend(ws, {
+          type: 'error',
+          message: 'Friend code is already bound to a different cryptographic key.',
+        });
+        return;
+      }
+
+      this.saveCodeOwner(
+        code,
+        thumbprint,
+        meta.pendingSigningJwk,
+        meta.pendingEncryptionJwk
+      );
+
+      this.setMeta(ws, {
+        ...meta,
+        chatCode: code,
+        pendingCode: undefined,
+        pendingNonce: undefined,
+        pendingSigningJwk: undefined,
+        pendingEncryptionJwk: undefined,
+      });
+
+      safeSend(ws, { type: 'chat-registered', code });
+      this.flushOfflineMessages(ws, code);
+      return;
+    }
+
+    if (type === 'chat-lookup') {
+      const code = normalizeCode(String(msg.code ?? ''));
+      const owner = code ? this.getCodeOwner(code) : null;
+      let online = false;
+      if (code) {
+        for (const sock of this.ctx.getWebSockets()) {
+          if (sock !== ws && this.getMeta(sock).chatCode === code) {
+            online = true;
+            break;
+          }
+        }
+      }
+      safeSend(ws, {
+        type: 'chat-peer-key',
+        code,
+        online,
+        signingPublicJwk: owner?.signingJwk ?? null,
+        encryptionPublicJwk: owner?.encryptionJwk ?? null,
+      });
+      return;
+    }
+
+    if (type === 'chat-unregister') {
+      const meta = this.getMeta(ws);
+      this.setMeta(ws, { ...meta, chatCode: undefined });
+      return;
+    }
+
+    if (type === 'chat-ack') {
+      const meta = this.getMeta(ws);
+      const messageId = String(msg.messageId ?? '').trim();
+      if (meta.chatCode && messageId) {
+        this.acknowledgeMessage(meta.chatCode, messageId);
+      }
+      return;
+    }
+
+    if (type === 'chat-send') {
+      const toCode = normalizeCode(String(msg.toCode ?? ''));
+      if (!toCode) return;
+
+      const pkt = msg.packet as { messageId?: unknown } | undefined;
+      const messageId =
+        typeof pkt?.messageId === 'string' && pkt.messageId.trim()
+          ? pkt.messageId.trim()
+          : crypto.randomUUID();
+
+      let deliveredCount = 0;
+      for (const target of this.ctx.getWebSockets()) {
+        if (target === ws) continue;
+        const tm = this.getMeta(target);
+        if (tm.chatCode === toCode) {
+          safeSend(target, { type: 'chat-message', packet: msg.packet });
+          deliveredCount++;
+        }
+      }
+
+      if (deliveredCount === 0) {
+        this.queueOfflineMessage(toCode, messageId, msg.packet);
+        safeSend(ws, { type: 'chat-queued', messageId, toCode });
+      }
+      return;
+    }
+
+    // --- Same-Account Device Sync (strictly between sockets authenticated with the same chatCode) ---
+    if (type === 'chat-self-sync') {
+      const meta = this.getMeta(ws);
+      if (!meta.chatCode) return;
+      for (const target of this.ctx.getWebSockets()) {
+        if (target === ws) continue;
+        if (this.getMeta(target).chatCode === meta.chatCode) {
+          safeSend(target, { type: 'chat-self-sync', payload: msg.payload });
+        }
+      }
+      return;
+    }
+
+    // --- Hybrid Direct File Transfer Offer (triggers P2P WebRTC DataChannel when peer is online) ---
+    if (type === 'file-offer') {
+      const toCode = normalizeCode(String(msg.toCode ?? ''));
+      const meta = this.getMeta(ws);
+      if (!toCode || !meta.chatCode) return;
+
+      for (const target of this.ctx.getWebSockets()) {
+        if (target === ws) continue;
+        if (this.getMeta(target).chatCode === toCode) {
+          safeSend(target, {
+            type: 'file-offer',
+            fromCode: meta.chatCode,
+            roomCode: msg.roomCode,
+            fileMeta: msg.fileMeta,
+          });
+        }
+      }
+      return;
+    }
+
+    // --- WebRTC Device & File Transfer Signaling ---
+    if (type === 'leave-room') {
+      this.leaveRoom(ws);
+      return;
+    }
+
+    if (type === 'host-room') {
+      const code = normalizeCode(String(msg.code ?? ''));
+      if (code.length < 4 || code.length > 24) {
+        safeSend(ws, { type: 'error', message: 'Pairing code must be 4-24 characters.' });
+        return;
+      }
+
+      this.leaveRoom(ws);
+
+      for (const existing of this.ctx.getWebSockets()) {
+        if (existing === ws) continue;
+        const em = this.getMeta(existing);
+        if (em.roomCode === code && em.roomRole === 'host') {
+          safeSend(ws, {
+            type: 'error',
+            message: 'Pairing code is already in use. Generate a fresh code.',
+          });
+          return;
+        }
+      }
+
+      const meta = this.getMeta(ws);
+      this.setMeta(ws, { ...meta, roomCode: code, roomRole: 'host' });
+      safeSend(ws, { type: 'room-hosted', code });
+      return;
+    }
+
+    if (type === 'join-room') {
+      const code = normalizeCode(String(msg.code ?? ''));
+      let hostWs: WebSocket | null = null;
+      let hasGuest = false;
+
+      for (const sock of this.ctx.getWebSockets()) {
+        const sm = this.getMeta(sock);
+        if (sm.roomCode === code) {
+          if (sm.roomRole === 'host') hostWs = sock;
+          if (sm.roomRole === 'guest') hasGuest = true;
+        }
+      }
+
+      if (!hostWs) {
+        safeSend(ws, {
+          type: 'error',
+          message: `No receiving device found waiting on code "${String(msg.code ?? '')}".`,
+        });
+        return;
+      }
+      if (hostWs === ws) {
+        safeSend(ws, {
+          type: 'error',
+          message: 'Cannot join your own receiving session from the same tab.',
+        });
+        return;
+      }
+      if (hasGuest) {
+        safeSend(ws, {
+          type: 'error',
+          message: 'That pairing code already has a connected sending device.',
+        });
+        return;
+      }
+
+      this.leaveRoom(ws);
+      const meta = this.getMeta(ws);
+      this.setMeta(ws, { ...meta, roomCode: code, roomRole: 'guest' });
+
+      safeSend(ws, { type: 'room-joined', code });
+      safeSend(hostWs, { type: 'peer-joined', code });
+      return;
+    }
+
+    if (type === 'signal') {
+      const meta = this.getMeta(ws);
+      const code = normalizeCode(String(msg.code ?? meta.roomCode ?? ''));
+      if (!code) return;
+
+      for (const target of this.ctx.getWebSockets()) {
+        if (target === ws) continue;
+        const tm = this.getMeta(target);
+        if (tm.roomCode === code) {
+          safeSend(target, { type: 'signal', code, payload: msg.payload });
+        }
+      }
+    }
+  }
+
+  async webSocketClose(ws: WebSocket) {
+    this.leaveRoom(ws);
+    const meta = this.getMeta(ws);
+    if (meta.chatCode) {
+      this.setMeta(ws, { ...meta, chatCode: undefined });
+    }
+  }
+
+  async webSocketError(ws: WebSocket) {
+    this.leaveRoom(ws);
+  }
+}

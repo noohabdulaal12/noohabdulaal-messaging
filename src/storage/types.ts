@@ -1,0 +1,102 @@
+import type { WrappedVaultKeyRecord } from '../crypto/cipher';
+import type { PasskeyBindingRecord } from '../crypto/webauthn';
+
+export interface AccountRegistryEntry {
+  accountId: string;
+  displayName: string;
+  handle: string;
+  friendCode: string;
+  avatarColor: string;
+  publicKeyFingerprint: string;
+  hasPin: boolean;
+  wrappedVaultKey?: WrappedVaultKeyRecord;
+  hasPasskey: boolean;
+  passkeyBinding?: PasskeyBindingRecord;
+  createdAt: number;
+  lastActiveAt: number;
+}
+
+export interface AccountIdentityProfile {
+  accountId: string;
+  displayName: string;
+  handle: string;
+  friendCode: string;
+  avatarColor: string;
+  publicKeyFingerprint: string;
+  signingPublicJwk: JsonWebKey;
+  signingPrivateJwk: JsonWebKey;
+  encryptionPublicJwk: JsonWebKey;
+  encryptionPrivateJwk: JsonWebKey;
+  createdAt: number;
+}
+
+export interface GroupMember {
+  friendCode: string;
+  name: string;
+  handle?: string;
+  avatarColor?: string;
+  isAdmin?: boolean;
+}
+
+export interface ChatThread {
+  id: string;
+  peerName: string;
+  peerHandle: string;
+  peerFriendCode: string;
+  peerEncryptionPublicJwk?: JsonWebKey;
+  avatarColor: string;
+  lastMessagePreview: string;
+  createdAt: number;
+  updatedAt: number;
+  /** Group chat fields */
+  isGroup?: boolean;
+  groupId?: string;
+  groupKeyBase64?: string;
+  groupMembers?: GroupMember[];
+  groupAdmins?: string[];
+}
+
+export interface ChatAttachment {
+  fileId: string;
+  fileName: string;
+  mimeType: string;
+  sizeBytes: number;
+  sha256: string;
+  transport: 'p2p' | 'encrypted-drop';
+  /** Decrypted file bytes encoded as base64 in this account's own isolated IndexedDB */
+  dataBase64?: string;
+  /** Blind encrypted drop reference (removed after recipient downloads & ACKs) */
+  dropId?: string;
+  keyBase64?: string;
+  ivBase64?: string;
+}
+
+export interface ChatMessage {
+  id: string;
+  chatId: string;
+  sender: 'self' | 'peer';
+  senderName?: string;
+  senderFriendCode?: string;
+  content: string;
+  timestamp: number;
+  signature?: string;
+  signatureVerified?: boolean;
+  e2eEncrypted?: boolean;
+  deliveryStatus?: 'pending' | 'sent';
+  attachment?: ChatAttachment;
+}
+
+export interface AccountBackupPayload {
+  schemaVersion: 1;
+  exportedAt: string;
+  identity: AccountIdentityProfile;
+  chats: ChatThread[];
+  messages: ChatMessage[];
+}
+
+export interface StoragePersistenceInfo {
+  supported: boolean;
+  persisted: boolean;
+  usageBytes: number;
+  quotaBytes: number;
+}

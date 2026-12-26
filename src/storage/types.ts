@@ -19,6 +19,18 @@ export interface AccountRegistryEntry {
   lastActiveAt: number;
 }
 
+export interface ContactEntry {
+  friendCode: string;
+  displayName: string;
+  handle?: string;
+  avatarColor: string;
+  avatarDataUrl?: string;
+  bio?: string;
+  statusText?: string;
+  muted?: boolean;
+  addedAt: number;
+}
+
 export interface AccountIdentityProfile {
   accountId: string;
   displayName: string;
@@ -28,6 +40,8 @@ export interface AccountIdentityProfile {
   avatarDataUrl?: string;
   bio?: string;
   statusText?: string;
+  contacts?: ContactEntry[];
+  blockedCodes?: string[];
   publicKeyFingerprint: string;
   signingPublicJwk: JsonWebKey;
   signingPrivateJwk: JsonWebKey;
@@ -58,6 +72,7 @@ export interface ChatThread {
   lastMessagePreview: string;
   createdAt: number;
   updatedAt: number;
+  muted?: boolean;
   /** Group chat fields */
   isGroup?: boolean;
   groupId?: string;

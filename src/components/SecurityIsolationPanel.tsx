@@ -100,6 +100,7 @@ export function SecurityIsolationPanel() {
   };
 
   const handleRemovePin = async () => {
+    if (!window.confirm('Remove the PIN lock from this account?')) return;
     setPinBusy(true);
     try {
       await updateActiveAccountPinAction(null);
@@ -180,9 +181,11 @@ export function SecurityIsolationPanel() {
                         type="button"
                         class="btn btn-ghost btn-sm"
                         disabled={profileBusy()}
-                        onClick={() =>
-                          void updateActiveProfileAction({ avatarDataUrl: null })
-                        }
+                        onClick={() => {
+                          if (window.confirm('Remove your profile photo?')) {
+                            void updateActiveProfileAction({ avatarDataUrl: null });
+                          }
+                        }}
                       >
                         Remove
                       </button>
@@ -316,7 +319,11 @@ export function SecurityIsolationPanel() {
                       <button
                         type="button"
                         class="btn btn-ghost btn-sm"
-                        onClick={() => void removePasskeyFromActiveAccountAction()}
+                        onClick={() => {
+                          if (window.confirm('Remove the Passkey binding from this account?')) {
+                            void removePasskeyFromActiveAccountAction();
+                          }
+                        }}
                         disabled={passkeyBusy()}
                       >
                         Remove

@@ -4,19 +4,24 @@ import type { ChatAttachment } from '../storage/types';
 import {
   activeIdentity,
   addGroupMemberAction,
+  addOrUpdateContactAction,
+  blockedCodes,
   chats,
+  contacts,
   createGroupChatAction,
   createNewChatThread,
   deleteChatThreadAction,
   deleteMessageAction,
   generateGroupInviteCode,
+  isCodeBlocked,
+  isContactSaved,
   joinGroupByInviteCodeAction,
   leaveGroupAction,
   messages,
   openOrCreateDirectChatAction,
+  removeContactAction,
   removeGroupMemberAction,
   resyncGroupAction,
-  seedSampleChatsAction,
   selectChatThread,
   selectedChat,
   selectedChatId,
@@ -24,6 +29,9 @@ import {
   sendFileAttachmentAction,
   showToast,
   startVoiceCallAction,
+  toggleBlockCodeAction,
+  toggleMuteChatAction,
+  toggleMuteContactAction,
   voiceCallState,
 } from '../state/appStore';
 
@@ -74,20 +82,19 @@ function triggerAttachmentDownload(att: ChatAttachment) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-const CANNED_REPLIES = [
-  'Got it — verified locally.',
-  'Sounds good!',
-  'Message received with zero cloud storage.',
-  'Nice, try exporting a backup or sending over P2P.',
-];
-
 export function ChatWorkspace() {
   const [draft, setDraft] = createSignal('');
   const [sendingFile, setSendingFile] = createSignal(false);
+  const [listView, setListView] = createSignal<'chats' | 'contacts'>('chats');
   const [showNewChatForm, setShowNewChatForm] = createSignal(false);
   const [newChatMode, setNewChatMode] = createSignal<'direct' | 'group' | 'join'>('direct');
   const [newPeerName, setNewPeerName] = createSignal('');
   const [newPeerCode, setNewPeerCode] = createSignal('');
+
+  // Contact form state
+  const [showAddContactForm, setShowAddContactForm] = createSignal(false);
+  const [contactName, setContactName] = createSignal('');
+  const [contactCode, setContactCode] = createSignal('');
 
   // Mobile chat pane toggle: false = show chat list, true = show open conversation
   const [mobileShowMessages, setMobileShowMessages] = createSignal(false);
@@ -301,10 +308,37 @@ export function ChatWorkspace() {
     }
   };
 
-  const handleSimulateReply = async () => {
-    const pick =
-      CANNED_REPLIES[Math.floor(Math.random() * CANNED_REPLIES.length)];
-    await sendChatMessageAction(pick, 'peer');
+  const handleAddContact = async (e: SubmitEvent) => {
+    e.preventDefault();
+    try {
+      await addOrUpdateContactAction({
+        displayName: contactName(),
+        friendCode: contactCode(),
+      });
+      setContactName('');
+      setContactCode('');
+      setShowAddContactForm(false);
+    } catch (err) {
+      showToast('error', err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleConfirmBlockToggle = async (friendCode: string, displayName: string) => {
+    const blocked = isCodeBlocked(friendCode);
+    if (
+      !blocked &&
+      !window.confirm(
+        `Block ${displayName}? They won't be able to message or call you on this device.`
+      )
+    ) {
+      return;
+    }
+    await toggleBlockCodeAction(friendCode, displayName);
+  };
+
+  const uncontactedBlockedCodes = () => {
+    const savedSet = new Set(contacts().map((c) => normalizeCode(c.friendCode)));
+    return blockedCodes().filter((code) => !savedSet.has(normalizeCode(code)));
   };
 
   const isCurrentUserGroupAdmin = () => {
@@ -331,9 +365,10 @@ export function ChatWorkspace() {
     }
   };
 
-  const handleRemoveGroupMember = async (memberCode: string) => {
+  const handleRemoveGroupMember = async (memberCode: string, memberName: string) => {
     const chat = selectedChat();
     if (!chat?.isGroup) return;
+    if (!window.confirm(`Remove ${memberName} from "${chat.peerName}"?`)) return;
     setGroupBusy(true);
     try {
       await removeGroupMemberAction(chat.id, memberCode);
@@ -351,17 +386,47 @@ export function ChatWorkspace() {
     >
       <div class="chat-list-pane">
         <div class="pane-header">
-          <h3>Chats</h3>
-          <button
-            type="button"
-            class="btn btn-ghost btn-xs"
-            onClick={() => setShowNewChatForm((v) => !v)}
+          <div class="segmented-group pane-seg">
+            <button
+              type="button"
+              class="seg-btn"
+              classList={{ active: listView() === 'chats' }}
+              onClick={() => setListView('chats')}
+            >
+              Chats
+            </button>
+            <button
+              type="button"
+              class="seg-btn"
+              classList={{ active: listView() === 'contacts' }}
+              onClick={() => setListView('contacts')}
+            >
+              Contacts
+            </button>
+          </div>
+          <Show
+            when={listView() === 'chats'}
+            fallback={
+              <button
+                type="button"
+                class="btn btn-ghost btn-xs"
+                onClick={() => setShowAddContactForm((v) => !v)}
+              >
+                {showAddContactForm() ? 'Close' : '+ Add'}
+              </button>
+            }
           >
-            {showNewChatForm() ? 'Close' : '+ New'}
-          </button>
+            <button
+              type="button"
+              class="btn btn-ghost btn-xs"
+              onClick={() => setShowNewChatForm((v) => !v)}
+            >
+              {showNewChatForm() ? 'Close' : '+ New'}
+            </button>
+          </Show>
         </div>
 
-        <Show when={showNewChatForm()}>
+        <Show when={listView() === 'chats' && showNewChatForm()}>
           <form class="inline-new-chat" onSubmit={(e) => void handleCreateChat(e)}>
             <div class="segmented-group full-seg-3">
               <button
@@ -421,60 +486,248 @@ export function ChatWorkspace() {
           </form>
         </Show>
 
-        <div class="thread-list">
-          <Show
-            when={chats().length > 0}
-            fallback={
-              <div class="empty-threads">
-                <p class="muted">No chats yet</p>
-                <button
-                  type="button"
-                  class="btn btn-secondary btn-sm"
-                  onClick={() => void seedSampleChatsAction()}
-                >
-                  Add sample chats
-                </button>
-              </div>
-            }
-          >
-            <For each={chats()}>
-              {(chat) => (
-                <button
-                  type="button"
-                  class="thread-item"
-                  classList={{ active: selectedChatId() === chat.id }}
-                  onClick={() => {
-                    setShowGroupInfo(false);
-                    setShowPeerInfo(false);
-                    setMobileShowMessages(true);
-                    void selectChatThread(chat.id);
-                  }}
-                >
-                  <div
-                    class="avatar avatar-sm"
-                    style={{ 'background-color': chat.avatarColor }}
-                  >
-                    <Show
-                      when={!chat.isGroup && chat.peerAvatarDataUrl}
-                      fallback={chat.peerName.slice(0, 2).toUpperCase()}
+        <Show when={listView() === 'contacts' && showAddContactForm()}>
+          <form class="inline-new-chat" onSubmit={(e) => void handleAddContact(e)}>
+            <input
+              type="text"
+              placeholder="Contact name"
+              value={contactName()}
+              onInput={(e) => setContactName(e.currentTarget.value)}
+              required
+            />
+            <input
+              type="text"
+              placeholder="Friend code (e.g. K7M4-P9X2-B6TQ)"
+              value={contactCode()}
+              onInput={(e) => setContactCode(e.currentTarget.value)}
+              required
+            />
+            <button type="submit" class="btn btn-primary btn-sm">
+              Save contact
+            </button>
+          </form>
+        </Show>
+
+        <Show
+          when={listView() === 'chats'}
+          fallback={
+            <div class="thread-list">
+              <Show
+                when={contacts().length > 0 || uncontactedBlockedCodes().length > 0}
+                fallback={
+                  <div class="empty-threads">
+                    <p class="muted">No contacts yet</p>
+                    <button
+                      type="button"
+                      class="btn btn-secondary btn-sm"
+                      onClick={() => setShowAddContactForm(true)}
                     >
-                      {(src) => (
-                        <img class="avatar-img" src={src()} alt={chat.peerName} />
-                      )}
-                    </Show>
+                      + Add contact
+                    </button>
                   </div>
-                  <div class="thread-item-body">
-                    <div class="thread-item-top">
-                      <span class="thread-name">{chat.peerName}</span>
-                      <span class="thread-time">{formatTime(chat.updatedAt)}</span>
+                }
+              >
+                <For each={contacts()}>
+                  {(contact) => {
+                    const blocked = () => isCodeBlocked(contact.friendCode);
+                    return (
+                      <div class="contact-card">
+                        <div class="contact-card-top">
+                          <div
+                            class="avatar avatar-sm"
+                            style={{ 'background-color': contact.avatarColor }}
+                          >
+                            <Show
+                              when={contact.avatarDataUrl}
+                              fallback={contact.displayName.slice(0, 2).toUpperCase()}
+                            >
+                              {(src) => (
+                                <img
+                                  class="avatar-img"
+                                  src={src()}
+                                  alt={contact.displayName}
+                                />
+                              )}
+                            </Show>
+                          </div>
+                          <div class="thread-item-body">
+                            <div class="thread-item-top">
+                              <span class="thread-name">
+                                {contact.displayName}
+                                <Show when={contact.muted}>
+                                  <span class="muted-xs" title="Muted"> 🔇</span>
+                                </Show>
+                              </span>
+                              <Show when={blocked()}>
+                                <span class="status-pill danger">Blocked</span>
+                              </Show>
+                            </div>
+                            <div class="thread-preview mono">#{contact.friendCode}</div>
+                          </div>
+                        </div>
+                        <div class="contact-actions">
+                          <button
+                            type="button"
+                            class="btn btn-secondary btn-xs"
+                            onClick={() => {
+                              setListView('chats');
+                              setMobileShowMessages(true);
+                              void openOrCreateDirectChatAction({
+                                friendCode: contact.friendCode,
+                                name: contact.displayName,
+                                handle: contact.handle,
+                                avatarColor: contact.avatarColor,
+                                avatarDataUrl: contact.avatarDataUrl,
+                              });
+                            }}
+                          >
+                            Chat
+                          </button>
+                          <button
+                            type="button"
+                            class="btn btn-ghost btn-xs"
+                            disabled={blocked() || voiceCallState().status !== 'idle'}
+                            onClick={() =>
+                              void startVoiceCallAction(
+                                contact.friendCode,
+                                contact.displayName
+                              )
+                            }
+                          >
+                            Call
+                          </button>
+                          <button
+                            type="button"
+                            class="btn btn-ghost btn-xs"
+                            onClick={() =>
+                              void toggleMuteContactAction(contact.friendCode)
+                            }
+                          >
+                            {contact.muted ? 'Unmute' : 'Mute'}
+                          </button>
+                          <button
+                            type="button"
+                            class="btn btn-ghost btn-xs"
+                            onClick={() =>
+                              void handleConfirmBlockToggle(
+                                contact.friendCode,
+                                contact.displayName
+                              )
+                            }
+                          >
+                            {blocked() ? 'Unblock' : 'Block'}
+                          </button>
+                          <button
+                            type="button"
+                            class="btn btn-ghost btn-xs text-danger"
+                            onClick={() => {
+                              if (
+                                window.confirm(
+                                  `Remove ${contact.displayName} from your contacts?`
+                                )
+                              ) {
+                                void removeContactAction(contact.friendCode);
+                              }
+                            }}
+                          >
+                            Remove
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  }}
+                </For>
+
+                <Show when={uncontactedBlockedCodes().length > 0}>
+                  <div class="blocked-section-header muted-xs">Blocked users</div>
+                  <For each={uncontactedBlockedCodes()}>
+                    {(code) => (
+                      <div class="contact-card">
+                        <div class="kv-row">
+                          <span class="mono muted-xs">#{code}</span>
+                          <button
+                            type="button"
+                            class="btn btn-ghost btn-xs"
+                            onClick={() => void toggleBlockCodeAction(code, code)}
+                          >
+                            Unblock
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </For>
+                </Show>
+              </Show>
+            </div>
+          }
+        >
+          <div class="thread-list">
+            <Show
+              when={chats().length > 0}
+              fallback={
+                <div class="empty-threads">
+                  <p class="muted">No chats yet</p>
+                  <button
+                    type="button"
+                    class="btn btn-secondary btn-sm"
+                    onClick={() => setShowNewChatForm(true)}
+                  >
+                    + Start a chat
+                  </button>
+                </div>
+              }
+            >
+              <For each={chats()}>
+                {(chat) => (
+                  <button
+                    type="button"
+                    class="thread-item"
+                    classList={{ active: selectedChatId() === chat.id }}
+                    onClick={() => {
+                      setShowGroupInfo(false);
+                      setShowPeerInfo(false);
+                      setMobileShowMessages(true);
+                      void selectChatThread(chat.id);
+                    }}
+                  >
+                    <div
+                      class="avatar avatar-sm"
+                      style={{ 'background-color': chat.avatarColor }}
+                    >
+                      <Show
+                        when={!chat.isGroup && chat.peerAvatarDataUrl}
+                        fallback={chat.peerName.slice(0, 2).toUpperCase()}
+                      >
+                        {(src) => (
+                          <img class="avatar-img" src={src()} alt={chat.peerName} />
+                        )}
+                      </Show>
                     </div>
-                    <div class="thread-preview">{chat.lastMessagePreview}</div>
-                  </div>
-                </button>
-              )}
-            </For>
-          </Show>
-        </div>
+                    <div class="thread-item-body">
+                      <div class="thread-item-top">
+                        <span class="thread-name">
+                          {chat.peerName}
+                          <Show when={chat.muted}>
+                            <span class="muted-xs" title="Muted"> 🔇</span>
+                          </Show>
+                        </span>
+                        <Show
+                          when={!chat.isGroup && isCodeBlocked(chat.peerFriendCode)}
+                          fallback={
+                            <span class="thread-time">{formatTime(chat.updatedAt)}</span>
+                          }
+                        >
+                          <span class="status-pill danger">Blocked</span>
+                        </Show>
+                      </div>
+                      <div class="thread-preview">{chat.lastMessagePreview}</div>
+                    </div>
+                  </button>
+                )}
+              </For>
+            </Show>
+          </div>
+        </Show>
       </div>
 
       <div class="chat-messages-pane">
@@ -546,7 +799,10 @@ export function ChatWorkspace() {
                     <button
                       type="button"
                       class="btn btn-ghost btn-xs"
-                      disabled={voiceCallState().status !== 'idle'}
+                      disabled={
+                        voiceCallState().status !== 'idle' ||
+                        isCodeBlocked(chat().peerFriendCode)
+                      }
                       onClick={() =>
                         void startVoiceCallAction(chat().peerFriendCode, chat().peerName)
                       }
@@ -554,14 +810,15 @@ export function ChatWorkspace() {
                     >
                       📞 Call
                     </button>
-                    <button
-                      type="button"
-                      class="btn btn-ghost btn-xs"
-                      onClick={() => void handleSimulateReply()}
-                    >
-                      Simulate reply
-                    </button>
                   </Show>
+                  <button
+                    type="button"
+                    class="btn btn-ghost btn-xs"
+                    onClick={() => void toggleMuteChatAction(chat().id)}
+                    title={chat().muted ? 'Unmute notifications' : 'Mute notifications'}
+                  >
+                    {chat().muted ? 'Unmute' : 'Mute'}
+                  </button>
                   <Show when={chat().isGroup}>
                     <button
                       type="button"
@@ -576,9 +833,17 @@ export function ChatWorkspace() {
                     class="btn btn-ghost btn-xs text-danger"
                     onClick={() => {
                       if (chat().isGroup) {
-                        void leaveGroupAction(chat().id);
+                        if (window.confirm(`Leave group "${chat().peerName}"?`)) {
+                          void leaveGroupAction(chat().id);
+                        }
                       } else {
-                        void deleteChatThreadAction(chat().id);
+                        if (
+                          window.confirm(
+                            `Delete chat with ${chat().peerName} and all its messages on this device?`
+                          )
+                        ) {
+                          void deleteChatThreadAction(chat().id);
+                        }
                       }
                     }}
                   >
@@ -614,6 +879,39 @@ export function ChatWorkspace() {
                       <Show when={chat().peerBio}>
                         <span class="muted">{chat().peerBio}</span>
                       </Show>
+                      <div class="row-actions" style={{ 'margin-top': '6px' }}>
+                        <Show when={!isContactSaved(chat().peerFriendCode)}>
+                          <button
+                            type="button"
+                            class="btn btn-secondary btn-xs"
+                            onClick={() =>
+                              void addOrUpdateContactAction({
+                                friendCode: chat().peerFriendCode,
+                                displayName: chat().peerName,
+                                handle: chat().peerHandle,
+                                avatarColor: chat().avatarColor,
+                                avatarDataUrl: chat().peerAvatarDataUrl,
+                                bio: chat().peerBio,
+                                statusText: chat().peerStatusText,
+                              })
+                            }
+                          >
+                            + Save contact
+                          </button>
+                        </Show>
+                        <button
+                          type="button"
+                          class="btn btn-ghost btn-xs text-danger"
+                          onClick={() =>
+                            void handleConfirmBlockToggle(
+                              chat().peerFriendCode,
+                              chat().peerName
+                            )
+                          }
+                        >
+                          {isCodeBlocked(chat().peerFriendCode) ? 'Unblock' : 'Block user'}
+                        </button>
+                      </div>
                     </div>
                   </div>
                 </div>
@@ -664,6 +962,35 @@ export function ChatWorkspace() {
                                 >
                                   Message
                                 </button>
+                                <Show when={!isContactSaved(member.friendCode)}>
+                                  <button
+                                    type="button"
+                                    class="btn btn-ghost btn-xs"
+                                    onClick={() =>
+                                      void addOrUpdateContactAction({
+                                        friendCode: member.friendCode,
+                                        displayName: member.name,
+                                        handle: member.handle,
+                                        avatarColor: member.avatarColor,
+                                        avatarDataUrl: member.avatarDataUrl,
+                                      })
+                                    }
+                                  >
+                                    Save
+                                  </button>
+                                </Show>
+                                <button
+                                  type="button"
+                                  class="btn btn-ghost btn-xs"
+                                  onClick={() =>
+                                    void handleConfirmBlockToggle(
+                                      member.friendCode,
+                                      member.name
+                                    )
+                                  }
+                                >
+                                  {isCodeBlocked(member.friendCode) ? 'Unblock' : 'Block'}
+                                </button>
                               </Show>
                               <Show when={isCurrentUserGroupAdmin() && !isSelf()}>
                                 <button
@@ -671,7 +998,10 @@ export function ChatWorkspace() {
                                   class="btn btn-ghost btn-xs text-danger"
                                   disabled={groupBusy()}
                                   onClick={() =>
-                                    void handleRemoveGroupMember(member.friendCode)
+                                    void handleRemoveGroupMember(
+                                      member.friendCode,
+                                      member.name
+                                    )
                                   }
                                 >
                                   Remove
@@ -855,7 +1185,15 @@ export function ChatWorkspace() {
                                   ? 'Delete for everyone'
                                   : 'Delete for me'
                               }
-                              onClick={() => void deleteMessageAction(msg.id)}
+                              onClick={() => {
+                                const promptText =
+                                  msg.sender === 'self'
+                                    ? 'Delete this message for everyone?'
+                                    : 'Delete this message for you?';
+                                if (window.confirm(promptText)) {
+                                  void deleteMessageAction(msg.id);
+                                }
+                              }}
                             >
                               ×
                             </button>
@@ -867,73 +1205,96 @@ export function ChatWorkspace() {
               </div>
 
               <Show
-                when={!isRecording()}
+                when={!chat().isGroup && isCodeBlocked(chat().peerFriendCode)}
                 fallback={
-                  <div class="chat-composer recording-bar">
-                    <span class="rec-dot" />
-                    <span class="rec-time">
-                      Recording {formatDuration(recordSeconds())}
-                    </span>
-                    <div class="row-actions" style={{ 'margin-left': 'auto' }}>
+                  <Show
+                    when={!isRecording()}
+                    fallback={
+                      <div class="chat-composer recording-bar">
+                        <span class="rec-dot" />
+                        <span class="rec-time">
+                          Recording {formatDuration(recordSeconds())}
+                        </span>
+                        <div class="row-actions" style={{ 'margin-left': 'auto' }}>
+                          <button
+                            type="button"
+                            class="btn btn-ghost btn-sm"
+                            onClick={() => handleFinishRecording(false)}
+                          >
+                            Cancel
+                          </button>
+                          <button
+                            type="button"
+                            class="btn btn-primary btn-sm"
+                            onClick={() => handleFinishRecording(true)}
+                          >
+                            Send voice
+                          </button>
+                        </div>
+                      </div>
+                    }
+                  >
+                    <form class="chat-composer" onSubmit={(e) => void handleSend(e)}>
+                      <input
+                        ref={fileInputRef}
+                        type="file"
+                        style={{ display: 'none' }}
+                        onChange={(e) => void handleFilePicked(e)}
+                      />
                       <button
                         type="button"
-                        class="btn btn-ghost btn-sm"
-                        onClick={() => handleFinishRecording(false)}
+                        class="btn btn-ghost btn-attach"
+                        onClick={() => fileInputRef?.click()}
+                        disabled={sendingFile() || !activeIdentity()}
+                        title="Attach file"
+                        aria-label="Attach file"
                       >
-                        Cancel
+                        {sendingFile() ? '…' : '📎'}
                       </button>
                       <button
                         type="button"
-                        class="btn btn-primary btn-sm"
-                        onClick={() => handleFinishRecording(true)}
+                        class="btn btn-ghost btn-attach"
+                        onClick={() => void handleStartVoiceRecording()}
+                        disabled={sendingFile() || !activeIdentity()}
+                        title="Record voice message"
+                        aria-label="Record voice message"
                       >
-                        Send voice
+                        🎤
                       </button>
-                    </div>
-                  </div>
+                      <input
+                        type="text"
+                        placeholder={`Message ${chat().peerName}...`}
+                        value={draft()}
+                        onInput={(e) => setDraft(e.currentTarget.value)}
+                      />
+                      <button
+                        type="submit"
+                        class="btn btn-primary"
+                        disabled={!draft().trim() || !activeIdentity()}
+                      >
+                        Send
+                      </button>
+                    </form>
+                  </Show>
                 }
               >
-                <form class="chat-composer" onSubmit={(e) => void handleSend(e)}>
-                  <input
-                    ref={fileInputRef}
-                    type="file"
-                    style={{ display: 'none' }}
-                    onChange={(e) => void handleFilePicked(e)}
-                  />
+                <div class="chat-composer blocked-banner">
+                  <span class="muted">
+                    You blocked {chat().peerName}. Unblock to send messages or call.
+                  </span>
                   <button
                     type="button"
-                    class="btn btn-ghost btn-attach"
-                    onClick={() => fileInputRef?.click()}
-                    disabled={sendingFile() || !activeIdentity()}
-                    title="Attach file"
-                    aria-label="Attach file"
+                    class="btn btn-secondary btn-xs"
+                    onClick={() =>
+                      void toggleBlockCodeAction(
+                        chat().peerFriendCode,
+                        chat().peerName
+                      )
+                    }
                   >
-                    {sendingFile() ? '…' : '📎'}
+                    Unblock
                   </button>
-                  <button
-                    type="button"
-                    class="btn btn-ghost btn-attach"
-                    onClick={() => void handleStartVoiceRecording()}
-                    disabled={sendingFile() || !activeIdentity()}
-                    title="Record voice message"
-                    aria-label="Record voice message"
-                  >
-                    🎤
-                  </button>
-                  <input
-                    type="text"
-                    placeholder={`Message ${chat().peerName}...`}
-                    value={draft()}
-                    onInput={(e) => setDraft(e.currentTarget.value)}
-                  />
-                  <button
-                    type="submit"
-                    class="btn btn-primary"
-                    disabled={!draft().trim() || !activeIdentity()}
-                  >
-                    Send
-                  </button>
-                </form>
+                </div>
               </Show>
             </>
           )}

@@ -88,6 +88,7 @@ import type {
   ChatAttachment,
   ChatMessage,
   ChatThread,
+  ContactEntry,
   GroupMember,
   StoragePersistenceInfo,
 } from '../storage/types';
@@ -148,7 +149,17 @@ const liveMessenger = new LiveMessenger(
     showToast('error', errMsg);
   },
   (fromCode, payload) => {
-    void voiceCallManager.handleSignal(fromCode, payload as CallSignalPayload);
+    const callPayload = payload as CallSignalPayload;
+    if (isCodeBlocked(fromCode)) {
+      if (callPayload.kind === 'offer') {
+        liveMessenger.sendCallSignal(fromCode, {
+          kind: 'reject',
+          callId: callPayload.callId,
+        });
+      }
+      return;
+    }
+    void voiceCallManager.handleSignal(fromCode, callPayload);
   },
   () => {
     voiceCallManager.handleUnavailable();
@@ -164,6 +175,10 @@ const voiceCallManager = new VoiceCallManager({
 export async function startVoiceCallAction(peerCode: string, peerName: string) {
   const identity = activeIdentity();
   if (!identity) return;
+  if (isCodeBlocked(peerCode)) {
+    showToast('error', `Unblock ${peerName} before calling.`);
+    return;
+  }
   await voiceCallManager.startCall(peerCode, peerName, identity.displayName);
 }
 
@@ -250,6 +265,232 @@ export const selectedChat = createMemo(() => {
   if (!id) return null;
   return chats().find((c) => c.id === id) ?? null;
 });
+
+export const contacts = createMemo<ContactEntry[]>(() => {
+  const list = activeIdentity()?.contacts ?? [];
+  return [...list].sort((a, b) => a.displayName.localeCompare(b.displayName));
+});
+
+export const blockedCodes = createMemo<string[]>(() => {
+  return (activeIdentity()?.blockedCodes ?? []).map(normalizeFriendCode);
+});
+
+export function isCodeBlocked(rawCode: string): boolean {
+  const norm = normalizeFriendCode(rawCode);
+  if (!norm) return false;
+  return blockedCodes().includes(norm);
+}
+
+export function isContactSaved(rawCode: string): boolean {
+  const norm = normalizeFriendCode(rawCode);
+  if (!norm) return false;
+  return (activeIdentity()?.contacts ?? []).some(
+    (c) => normalizeFriendCode(c.friendCode) === norm
+  );
+}
+
+function isContactMuted(rawCode: string): boolean {
+  const norm = normalizeFriendCode(rawCode);
+  if (!norm) return false;
+  const contact = (activeIdentity()?.contacts ?? []).find(
+    (c) => normalizeFriendCode(c.friendCode) === norm
+  );
+  return Boolean(contact?.muted);
+}
+
+export async function addOrUpdateContactAction(input: {
+  friendCode: string;
+  displayName: string;
+  handle?: string;
+  avatarColor?: string;
+  avatarDataUrl?: string;
+  bio?: string;
+  statusText?: string;
+}) {
+  const session = activeDbSession;
+  const identity = activeIdentity();
+  if (!session || !identity) return;
+
+  const cleanCode = input.friendCode.trim().toUpperCase();
+  const normCode = normalizeFriendCode(cleanCode);
+  if (!normCode) {
+    throw new Error('Enter a valid friend code.');
+  }
+  if (normCode === normalizeFriendCode(identity.friendCode)) {
+    throw new Error('You cannot add your own friend code as a contact.');
+  }
+
+  const name = input.displayName.trim() || cleanCode;
+  const palette = ['#6366f1', '#10b981', '#3b82f6', '#f59e0b', '#ec4899', '#14b8a6'];
+  const existingList = identity.contacts ?? [];
+  const existing = existingList.find(
+    (c) => normalizeFriendCode(c.friendCode) === normCode
+  );
+
+  // Pull existing chat metadata if we already chatted with this person
+  const existingDm = chats().find(
+    (c) => !c.isGroup && normalizeFriendCode(c.peerFriendCode) === normCode
+  );
+
+  const nextEntry: ContactEntry = {
+    friendCode: existing?.friendCode ?? existingDm?.peerFriendCode ?? cleanCode,
+    displayName: name,
+    handle: input.handle ?? existing?.handle ?? existingDm?.peerHandle,
+    avatarColor:
+      input.avatarColor ??
+      existing?.avatarColor ??
+      existingDm?.avatarColor ??
+      palette[Math.floor(Math.random() * palette.length)],
+    avatarDataUrl:
+      input.avatarDataUrl ?? existing?.avatarDataUrl ?? existingDm?.peerAvatarDataUrl,
+    bio: input.bio ?? existing?.bio ?? existingDm?.peerBio,
+    statusText: input.statusText ?? existing?.statusText ?? existingDm?.peerStatusText,
+    muted: existing?.muted ?? existingDm?.muted ?? false,
+    addedAt: existing?.addedAt ?? Date.now(),
+  };
+
+  const nextContacts = existing
+    ? existingList.map((c) =>
+        normalizeFriendCode(c.friendCode) === normCode ? nextEntry : c
+      )
+    : [...existingList, nextEntry];
+
+  const updatedIdentity: AccountIdentityProfile = {
+    ...identity,
+    contacts: nextContacts,
+  };
+  await session.saveIdentity(updatedIdentity);
+  setActiveIdentity(updatedIdentity);
+  showToast('success', existing ? `Updated contact ${name}` : `Saved ${name} to contacts`);
+}
+
+export async function removeContactAction(friendCode: string) {
+  const session = activeDbSession;
+  const identity = activeIdentity();
+  if (!session || !identity) return;
+
+  const normCode = normalizeFriendCode(friendCode);
+  const existingList = identity.contacts ?? [];
+  const target = existingList.find(
+    (c) => normalizeFriendCode(c.friendCode) === normCode
+  );
+  if (!target) return;
+
+  const updatedIdentity: AccountIdentityProfile = {
+    ...identity,
+    contacts: existingList.filter(
+      (c) => normalizeFriendCode(c.friendCode) !== normCode
+    ),
+  };
+  await session.saveIdentity(updatedIdentity);
+  setActiveIdentity(updatedIdentity);
+  showToast('info', `Removed ${target.displayName} from contacts`);
+}
+
+export async function toggleBlockCodeAction(friendCode: string, displayName?: string) {
+  const session = activeDbSession;
+  const identity = activeIdentity();
+  if (!session || !identity) return;
+
+  const normCode = normalizeFriendCode(friendCode);
+  if (!normCode) return;
+  if (normCode === normalizeFriendCode(identity.friendCode)) return;
+
+  const current = (identity.blockedCodes ?? []).map(normalizeFriendCode);
+  const currentlyBlocked = current.includes(normCode);
+  const nextBlocked = currentlyBlocked
+    ? current.filter((c) => c !== normCode)
+    : [...current, normCode];
+
+  const updatedIdentity: AccountIdentityProfile = {
+    ...identity,
+    blockedCodes: nextBlocked,
+  };
+  await session.saveIdentity(updatedIdentity);
+  setActiveIdentity(updatedIdentity);
+
+  const label = displayName?.trim() || friendCode;
+  showToast(
+    'info',
+    currentlyBlocked ? `Unblocked ${label}` : `Blocked ${label}`
+  );
+}
+
+export async function toggleMuteChatAction(chatId: string) {
+  const session = activeDbSession;
+  const identity = activeIdentity();
+  if (!session || !identity) return;
+
+  const target = chats().find((c) => c.id === chatId);
+  if (!target) return;
+
+  const nextMuted = !target.muted;
+  await session.saveChat({ ...target, muted: nextMuted });
+
+  // Keep matching 1-to-1 contact mute state in sync
+  if (!target.isGroup) {
+    const normCode = normalizeFriendCode(target.peerFriendCode);
+    const existingContacts = identity.contacts ?? [];
+    if (existingContacts.some((c) => normalizeFriendCode(c.friendCode) === normCode)) {
+      const updatedIdentity: AccountIdentityProfile = {
+        ...identity,
+        contacts: existingContacts.map((c) =>
+          normalizeFriendCode(c.friendCode) === normCode
+            ? { ...c, muted: nextMuted }
+            : c
+        ),
+      };
+      await session.saveIdentity(updatedIdentity);
+      setActiveIdentity(updatedIdentity);
+    }
+  }
+
+  const refreshed = await session.listChats();
+  setChats(refreshed);
+  showToast(
+    'info',
+    nextMuted ? `Muted ${target.peerName}` : `Unmuted ${target.peerName}`
+  );
+}
+
+export async function toggleMuteContactAction(friendCode: string) {
+  const session = activeDbSession;
+  const identity = activeIdentity();
+  if (!session || !identity) return;
+
+  const normCode = normalizeFriendCode(friendCode);
+  const existingContacts = identity.contacts ?? [];
+  const target = existingContacts.find(
+    (c) => normalizeFriendCode(c.friendCode) === normCode
+  );
+  if (!target) return;
+
+  const nextMuted = !target.muted;
+  const updatedIdentity: AccountIdentityProfile = {
+    ...identity,
+    contacts: existingContacts.map((c) =>
+      normalizeFriendCode(c.friendCode) === normCode
+        ? { ...c, muted: nextMuted }
+        : c
+    ),
+  };
+  await session.saveIdentity(updatedIdentity);
+  setActiveIdentity(updatedIdentity);
+
+  // Sync matching DM thread if one exists
+  const dm = chats().find(
+    (c) => !c.isGroup && normalizeFriendCode(c.peerFriendCode) === normCode
+  );
+  if (dm) {
+    await session.saveChat({ ...dm, muted: nextMuted });
+    setChats(await session.listChats());
+  }
+
+  showToast(
+    'info',
+    nextMuted ? `Muted ${target.displayName}` : `Unmuted ${target.displayName}`
+  );
+}
 
 export function getActiveDbSession(): ProfileDbSession | null {
   return activeDbSession;
@@ -1417,7 +1658,7 @@ async function saveIncomingAttachmentMessage(options: {
       setMessages((prev) =>
         prev.some((m) => m.id === incomingMsg.id) ? prev : [...prev, incomingMsg]
       );
-    } else {
+    } else if (!targetChat!.muted && !isContactMuted(options.fromFriendCode)) {
       showToast(
         'info',
         options.attachment
@@ -1610,6 +1851,9 @@ const INLINE_FILE_MAX_BYTES = 15 * 1024 * 1024; // 15 MB inline / encrypted drop
 async function handleIncomingFileOffer(offer: IncomingFileOffer) {
   const session = activeDbSession;
   if (!session || !session.isOpen()) return;
+  if (isCodeBlocked(offer.fromCode) || isCodeBlocked(offer.fileMeta.fromFriendCode)) {
+    return;
+  }
 
   const meta = offer.fileMeta;
   const useStun = typeof window !== 'undefined' && window.location.protocol === 'https:';
@@ -1723,6 +1967,11 @@ async function handleIncomingLiveMessage(packet: LiveChatPacket) {
   const identity = activeIdentity();
   if (!session || !identity || !session.isOpen()) return;
 
+  // Drop all incoming traffic from blocked friend codes
+  if (isCodeBlocked(packet.fromFriendCode)) {
+    return;
+  }
+
   // --- Handle Peer Profile Update (avatar, display name, bio, status) ---
   if (packet.type === 'profile-update') {
     const validSig = await verifyMessageSignature(
@@ -1774,6 +2023,30 @@ async function handleIncomingLiveMessage(packet: LiveChatPacket) {
 
     if (anyUpdated) {
       setChats(await session.listChats());
+    }
+
+    const existingContacts = identity.contacts ?? [];
+    if (existingContacts.some((c) => normalizeFriendCode(c.friendCode) === fromNorm)) {
+      const updatedIdentity: AccountIdentityProfile = {
+        ...identity,
+        contacts: existingContacts.map((c) =>
+          normalizeFriendCode(c.friendCode) === fromNorm
+            ? {
+                ...c,
+                displayName: packet.fromName || c.displayName,
+                handle: packet.fromHandle || c.handle,
+                avatarDataUrl: packet.fromAvatarDataUrl ?? c.avatarDataUrl,
+                bio: packet.fromBio !== undefined ? packet.fromBio : c.bio,
+                statusText:
+                  packet.fromStatusText !== undefined
+                    ? packet.fromStatusText
+                    : c.statusText,
+              }
+            : c
+        ),
+      };
+      await session.saveIdentity(updatedIdentity);
+      setActiveIdentity(updatedIdentity);
     }
     return;
   }
@@ -2099,7 +2372,7 @@ async function handleIncomingLiveMessage(packet: LiveChatPacket) {
         setMessages((prev) =>
           prev.some((m) => m.id === incomingMsg.id) ? prev : [...prev, incomingMsg]
         );
-      } else {
+      } else if (!groupThread.muted) {
         showToast('info', `${groupThread.peerName}: ${packet.fromName}`);
       }
     });
@@ -2214,6 +2487,10 @@ export async function sendFileAttachmentAction(file: File) {
 
   const isLargeFile = file.size > INLINE_FILE_MAX_BYTES;
   const isGroup = Boolean(chat.isGroup && chat.groupId && chat.groupKeyBase64);
+  if (!isGroup && isCodeBlocked(chat.peerFriendCode)) {
+    showToast('error', `Unblock ${chat.peerName} before sending files.`);
+    return;
+  }
   const lookup = isGroup ? null : await liveMessenger.lookupPeerKeys(chat.peerFriendCode);
   const peerEncKey = isGroup
     ? undefined
@@ -2540,6 +2817,11 @@ export async function sendChatMessageAction(
 
   const trimmed = content.trim();
   if (!trimmed) return;
+
+  if (sender === 'self' && !chat.isGroup && isCodeBlocked(chat.peerFriendCode)) {
+    showToast('error', `Unblock ${chat.peerName} before sending messages.`);
+    return;
+  }
 
   const now = Date.now();
   let signature: string | undefined;

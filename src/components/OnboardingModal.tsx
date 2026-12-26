@@ -22,7 +22,6 @@ export function OnboardingModal() {
   const [avatarColor, setAvatarColor] = createSignal(AVATAR_COLORS[0]);
   const [pin, setPin] = createSignal('');
   const [bindPasskey, setBindPasskey] = createSignal(false);
-  const [seedSampleData, setSeedSampleData] = createSignal(true);
   const [submitting, setSubmitting] = createSignal(false);
   const [errorMsg, setErrorMsg] = createSignal<string | null>(null);
 
@@ -32,7 +31,6 @@ export function OnboardingModal() {
     setCustomFriendCode('');
     setPin('');
     setBindPasskey(false);
-    setSeedSampleData(true);
     setErrorMsg(null);
   };
 
@@ -65,7 +63,7 @@ export function OnboardingModal() {
         avatarColor: avatarColor(),
         pin: pin().trim() || undefined,
         bindPasskey: bindPasskey(),
-        seedSampleData: seedSampleData(),
+        seedSampleData: false,
       });
       resetForm();
     } catch (err) {
@@ -169,15 +167,6 @@ export function OnboardingModal() {
                     <span>Require Passkey to unlock</span>
                   </label>
                 </Show>
-
-                <label class="check-line">
-                  <input
-                    type="checkbox"
-                    checked={seedSampleData()}
-                    onChange={(e) => setSeedSampleData(e.currentTarget.checked)}
-                  />
-                  <span>Add sample chats</span>
-                </label>
               </div>
             </details>
 

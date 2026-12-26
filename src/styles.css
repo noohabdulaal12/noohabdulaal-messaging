@@ -964,6 +964,64 @@ textarea {
   gap: 10px;
 }
 
+.pane-seg {
+  padding: 2px;
+}
+
+.pane-seg .seg-btn {
+  padding: 4px 10px;
+  font-size: 12px;
+}
+
+.contact-card {
+  padding: 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.contact-card-top {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.contact-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.blocked-section-header {
+  padding: 10px 4px 4px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  font-weight: 600;
+}
+
+.status-pill {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 99px;
+  background: var(--bg-input);
+  color: var(--text-muted);
+}
+
+.status-pill.danger {
+  background: rgba(239, 68, 68, 0.14);
+  color: var(--danger);
+}
+
+.blocked-banner {
+  justify-content: space-between;
+  align-items: center;
+  background: rgba(239, 68, 68, 0.06);
+}
+
 .group-members-list {
   display: flex;
   flex-direction: column;

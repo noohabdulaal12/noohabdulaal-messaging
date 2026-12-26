@@ -391,6 +391,15 @@ describe('Messaging (messaging.noohabdulaal.com) Core Suite', () => {
       await new Promise((r) => setTimeout(r, 60));
       expect(hostMessages.some((m) => m.type === 'chat-message')).toBe(true);
 
+      // Bob registers once and goes offline so his account exists on the relay
+      const bobInitWs = new WebSocket(url);
+      await new Promise<void>((res) => bobInitWs.once('open', () => res()));
+      const bobInitMsgs: Array<Record<string, unknown>> = [];
+      bobInitWs.on('message', (d) => bobInitMsgs.push(JSON.parse(d.toString())));
+      await authClient(bobInitWs, bobInitMsgs, bobId);
+      bobInitWs.close();
+      await new Promise((r) => setTimeout(r, 40));
+
       // Offline message queue: send to Bob while offline -> deliver on auth reconnect -> delete on ACK
       senderWs.send(
         JSON.stringify({
@@ -445,6 +454,15 @@ describe('Messaging (messaging.noohabdulaal.com) Core Suite', () => {
       // Regression: same messageId sent to TWO offline group members must queue independently for both
       const carolId = await generateAccountIdentity();
       const daveId = await generateAccountIdentity();
+      for (const member of [carolId, daveId]) {
+        const initWs = new WebSocket(url);
+        await new Promise<void>((res) => initWs.once('open', () => res()));
+        const initMsgs: Array<Record<string, unknown>> = [];
+        initWs.on('message', (d) => initMsgs.push(JSON.parse(d.toString())));
+        await authClient(initWs, initMsgs, member);
+        initWs.close();
+      }
+      await new Promise((r) => setTimeout(r, 40));
       senderWs.send(
         JSON.stringify({
           type: 'chat-send',
@@ -722,6 +740,56 @@ describe('Messaging (messaging.noohabdulaal.com) Core Suite', () => {
       await new Promise((r) => setTimeout(r, 50));
       expect(a.inbox.some((m) => m.type === 'call-unavailable')).toBe(true);
 
+      // 4. Sending a message to a non-existent friend code must be rejected and NOT queued
+      const ghostCode = 'GHOST-9999-XXXX';
+      a.ws.send(
+        JSON.stringify({
+          type: 'chat-send',
+          toCode: ghostCode,
+          packet: { messageId: 'msg_ghost_1', content: 'secret' },
+        })
+      );
+      await new Promise((r) => setTimeout(r, 50));
+      expect(
+        a.inbox.some(
+          (m) => m.type === 'chat-rejected' && m.reason === 'not-found'
+        )
+      ).toBe(true);
+
+      // If an attacker later registers ghostCode, they must NOT receive msg_ghost_1
+      const attacker = await generateAccountIdentity();
+      const attackerWs = new WebSocket(wsUrl);
+      const attackerInbox: Array<Record<string, unknown>> = [];
+      attackerWs.on('message', (d) => attackerInbox.push(JSON.parse(d.toString())));
+      await new Promise<void>((res) => attackerWs.once('open', () => res()));
+      attackerWs.send(
+        JSON.stringify({
+          type: 'chat-auth-request',
+          code: ghostCode,
+          signingPublicJwk: attacker.signingPublicJwk,
+          encryptionPublicJwk: attacker.encryptionPublicJwk,
+        })
+      );
+      await new Promise((r) => setTimeout(r, 40));
+      const chAttacker = attackerInbox.find((m) => m.type === 'chat-challenge');
+      const normGhost = ghostCode.replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
+      const sigAttacker = await signAuthChallenge(
+        normGhost,
+        String(chAttacker!.nonce),
+        attacker.signingPrivateJwk
+      );
+      attackerWs.send(
+        JSON.stringify({
+          type: 'chat-auth-response',
+          code: ghostCode,
+          signature: sigAttacker,
+        })
+      );
+      await new Promise((r) => setTimeout(r, 60));
+      expect(attackerInbox.some((m) => m.type === 'chat-registered')).toBe(true);
+      expect(attackerInbox.some((m) => m.type === 'chat-message')).toBe(false);
+
+      attackerWs.close();
       a.ws.close();
     } finally {
       instance.close();

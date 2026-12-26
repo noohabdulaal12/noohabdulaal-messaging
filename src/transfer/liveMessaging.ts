@@ -661,6 +661,20 @@ export class LiveMessenger {
             return;
           }
 
+          if (data.type === 'chat-rejected') {
+            this.confirmOutbound(
+              String(data.messageId ?? ''),
+              String(data.toCode ?? '')
+            );
+            this.onRelayError?.(
+              String(
+                data.message ??
+                  `Recipient #${String(data.toCode ?? '')} does not exist.`
+              )
+            );
+            return;
+          }
+
           if (data.type === 'chat-peer-key') {
             const code = normalizeFriendCode(String(data.code ?? ''));
             const resolvers = this.pendingLookups.get(code);

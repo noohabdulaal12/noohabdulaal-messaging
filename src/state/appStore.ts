@@ -1471,11 +1471,29 @@ export async function createNewChatThread(
   peerFriendCode: string
 ) {
   const session = activeDbSession;
-  if (!session) throw new Error('No unlocked account mounted.');
+  const identity = activeIdentity();
+  if (!session || !identity) throw new Error('No unlocked account mounted.');
 
   const name = peerName.trim();
-  const code = peerFriendCode.trim() || '510-892';
+  const code = peerFriendCode.trim().toUpperCase();
   if (!name) throw new Error('Contact display name is required.');
+  if (!normalizeFriendCode(code)) {
+    throw new Error('A valid friend code is required.');
+  }
+  if (normalizeFriendCode(code) === normalizeFriendCode(identity.friendCode)) {
+    throw new Error('You cannot start a chat with your own friend code.');
+  }
+
+  let peerEncKey: JsonWebKey | undefined;
+  if (relayStatus() === 'connected') {
+    const lookedUp = await liveMessenger.lookupPeerKeys(code);
+    if (!lookedUp?.encryptionPublicJwk) {
+      throw new Error(
+        `No account found for #${code}. Ask them to open the app first or double-check the code.`
+      );
+    }
+    peerEncKey = lookedUp.encryptionPublicJwk;
+  }
 
   const palette = ['#10b981', '#3b82f6', '#f59e0b', '#ec4899', '#8b5cf6', '#14b8a6'];
   const color = palette[Math.floor(Math.random() * palette.length)];
@@ -1486,6 +1504,7 @@ export async function createNewChatThread(
     peerName: name,
     peerHandle: normalizeHandle('', name),
     peerFriendCode: code,
+    peerEncryptionPublicJwk: peerEncKey,
     avatarColor: color,
     lastMessagePreview: 'No messages yet',
     createdAt: now,
@@ -2520,6 +2539,14 @@ export async function sendFileAttachmentAction(file: File) {
     ? undefined
     : lookup?.encryptionPublicJwk ?? chat.peerEncryptionPublicJwk ?? undefined;
 
+  if (!isGroup && !peerEncKey) {
+    showToast(
+      'error',
+      `Account #${chat.peerFriendCode} does not exist (or hasn't connected yet). File not sent.`
+    );
+    return;
+  }
+
   if (isLargeFile && (isGroup || !lookup?.online)) {
     showToast(
       'error',
@@ -2871,14 +2898,20 @@ export async function sendChatMessageAction(
         }
       }
 
-      if (peerEncKey) {
-        const sharedKey = await derivePeerSharedKey(
-          identity.encryptionPrivateJwk,
-          peerEncKey
+      if (!peerEncKey) {
+        showToast(
+          'error',
+          `Account #${chat.peerFriendCode} does not exist (or hasn't connected yet). Message not sent.`
         );
-        encryptedPayload = await encryptJsonWithVaultKey(trimmed, sharedKey);
-        e2eEncrypted = true;
+        return;
       }
+
+      const sharedKey = await derivePeerSharedKey(
+        identity.encryptionPrivateJwk,
+        peerEncKey
+      );
+      encryptedPayload = await encryptJsonWithVaultKey(trimmed, sharedKey);
+      e2eEncrypted = true;
     }
   }
 

@@ -571,6 +571,18 @@ export function startSignalingServer(port: number = PORT) {
             ? pkt.messageId.trim()
             : crypto.randomUUID();
 
+        // Security: never accept or queue messages for unregistered / non-existent friend codes.
+        if (!codeOwners.has(targetCode)) {
+          sendJson(ws, {
+            type: 'chat-rejected',
+            reason: 'not-found',
+            messageId,
+            toCode: targetCode,
+            message: `Account #${targetCode} does not exist.`,
+          });
+          return;
+        }
+
         // Always persist in offline queue until recipient sends `chat-ack`
         const existing = offlineQueueByCode.get(targetCode) ?? [];
         if (!existing.some((q) => q.id === messageId)) {

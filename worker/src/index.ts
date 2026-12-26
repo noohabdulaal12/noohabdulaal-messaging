@@ -786,6 +786,19 @@ export class RelayRoom implements DurableObject {
           ? pkt.messageId.trim()
           : crypto.randomUUID();
 
+      // Security: never accept or queue messages for unregistered / non-existent friend codes.
+      // Otherwise an attacker could later register that code and read queued messages.
+      if (!this.getCodeOwner(toCode)) {
+        safeSend(ws, {
+          type: 'chat-rejected',
+          reason: 'not-found',
+          messageId,
+          toCode,
+          message: `Account #${toCode} does not exist.`,
+        });
+        return;
+      }
+
       // Always store in offline_messages FIRST until recipient explicitly sends `chat-ack`.
       this.queueOfflineMessage(toCode, messageId, msg.packet);
 

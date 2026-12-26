@@ -2,9 +2,9 @@
 
 This guide deploys **Messaging** using a **Cloudflare-only** setup:
 - **Frontend:** Cloudflare Pages → `https://messaging.noohabdulaal.com`
-- **Relay (WebSocket + WebRTC signaling):** Cloudflare Worker + Durable Objects (WebSocket Hibernation API) → `wss://relay.messaging.noohabdulaal.com`
+- **Relay (WebSocket + WebRTC signaling + encrypted drops):** Cloudflare Worker + Durable Objects (WebSocket Hibernation API + SQLite) → `wss://relay.messaging.noohabdulaal.com`
 
-All user data (keys, chats, messages, `.enc` backups) stays **100% in the browser's isolated IndexedDB** with zero cloud database.
+All user identity keys, chats, groups, voice notes, files, and `.enc` backups live **100% locally in the browser's isolated IndexedDB** (`app_profile_<accountId>`). The relay only holds public keys (`code_owners`), temporary E2E-encrypted offline messages (14-day TTL, deleted on `chat-ack`), and temporary blind ciphertext file drops (7-day TTL).
 
 ---
 
@@ -24,8 +24,9 @@ npx wrangler deploy
 ```
 
 What this does:
-- Deploys `worker/src/index.ts` with the `RelayRoom` Durable Object (SQLite-backed, WebSocket Hibernation enabled).
-- Automatically attaches the custom domain `relay.messaging.noohabdulaal.com` with TLS (`wss://`).
+- Deploys `worker/src/index.ts` with the `RelayRoom` Durable Object (SQLite-backed, WebSocket Hibernation API enabled).
+- Enables **ECDSA challenge-response auth + key pinning**, **offline message queue**, **same-account live sync**, and **ECDSA-authenticated `PUT /blob/:id`** blind encrypted file drops (up to **1.5 MB** in SQLite by default).
+- Automatically attaches the custom domain `relay.messaging.noohabdulaal.com` with TLS (`wss://` and `https://`).
 
 > **Note:** On the Cloudflare **Free plan**, Durable Objects with SQLite work immediately (up to 100k requests/day). For higher usage, upgrade to the Workers Paid plan (\$5/mo).
 
@@ -35,10 +36,24 @@ curl https://relay.messaging.noohabdulaal.com/health
 ```
 Expected response:
 ```json
-{"status":"ok","service":"messaging-relay","domain":"messaging.noohabdulaal.com"}
+{
+  "status": "ok",
+  "service": "messaging-relay",
+  "domain": "messaging.noohabdulaal.com",
+  "offlineQueue": true,
+  "challengeAuth": true,
+  "encryptedDrops": "sqlite"
+}
 ```
 
-*(Optional alternative: if you prefer same-origin routing `wss://messaging.noohabdulaal.com/ws-signaling` instead of a second subdomain, uncomment Option B in `worker/wrangler.toml` and leave `VITE_SIGNALING_URL` blank.)*
+### Optional: Same-Origin Route Instead of `relay.` Subdomain
+If you prefer `wss://messaging.noohabdulaal.com/ws-signaling` instead of a second subdomain, uncomment **Option B** in `worker/wrangler.toml` (and add a route for `messaging.noohabdulaal.com/blob/*` as well), then leave `VITE_SIGNALING_URL` blank.
+
+### Optional: Enable Cloudflare R2 for Larger Offline Files (up to 15 MB)
+Without R2, offline blind encrypted file/voice drops are stored in Durable Object SQLite (up to **1.5 MB**). To raise that limit to **15 MB**:
+1. Create a bucket: `npx wrangler r2 bucket create noohabdulaal-messaging-media`
+2. Uncomment the `[[r2_buckets]]` block in `worker/wrangler.toml` and re-run `npx wrangler deploy`.
+3. `/health` will now report `"encryptedDrops": "r2"`.
 
 ---
 
@@ -51,13 +66,13 @@ Expected response:
    - **Framework preset:** `None` (or `Vite`)
    - **Build command:** `npm run build`
    - **Build output directory:** `dist`
-4. Under **Settings → Environment variables**, add:
+4. Under **Settings → Environment variables**, add (before building — Vite bakes `VITE_*` vars at build time):
    - `VITE_SIGNALING_URL` = `wss://relay.messaging.noohabdulaal.com`
 5. Under **Custom domains**, add **`messaging.noohabdulaal.com`** and activate it.
-6. Trigger a redeploy so the `VITE_SIGNALING_URL` variable is baked into `dist/`.
+6. Trigger a redeploy if you added `VITE_SIGNALING_URL` after the first build.
 
 ### Option B — Direct CLI Upload
-```bash
+```powershell
 # From project root (Windows PowerShell)
 $env:VITE_SIGNALING_URL = "wss://relay.messaging.noohabdulaal.com"
 npm run build
@@ -76,33 +91,48 @@ Security headers (`public/_headers`) and SPA fallback (`public/_redirects`) are 
 npm run build
 npm test
 ```
-Verifies ECDSA/ECDH key generation, message signing, PIN vault encryption, isolated IndexedDB sessions, `.enc` backup/restore, chunked WebRTC framing/SHA-256 verification, and WebSocket signaling/chat relay.
+Runs **6/6** tests verifying:
+- `ECDSA`/`ECDH P-256` keys, 12-char Base32 friend codes (`XXXX-XXXX-XXXX`), message signing, and `ECDH` agreement
+- Strict per-account IndexedDB isolation and `PBKDF2` + `AES-256-GCM` PIN vault encryption at rest
+- Gzipped `.enc` (`MSGBKP01`) backup/restore and wrong-passphrase rejection
+- WebRTC chunked framing, out-of-order reassembly, `SHA-256` verification, and `MSGSDP1:` tokens
+- WebSocket signaling, ECDSA challenge-response auth, imposter keypair hijack rejection, `chat-lookup`, offline queue + `chat-ack` cleanup, and same-account `chat-self-sync` isolation
+- Client-side file encryption/decryption and `/blob/:id` CRUD (`401` on unauthenticated `PUT`, `200` on ECDSA-signed `PUT`)
 
 ### B. Live Production Smoke Test (`https://messaging.noohabdulaal.com`)
 1. **Account & Isolation:**
    - Open `https://messaging.noohabdulaal.com` on **Device 1 (Desktop)**.
-   - Click **Create account**, enter a name and optional PIN, then note your friend code (e.g., `#482-910`).
+   - Click **Create account**, enter a name and optional PIN, and note your 12-character friend code (e.g., `#K7M4-P9X2-B6TQ`).
    - Open **Settings → Storage & diagnostics** to confirm persistent storage and `messaging_account_registry` / `app_profile_<id>`.
-2. **Cross-Device Live Messaging (E2E Encrypted):**
+2. **Cross-Device Direct Chat + Offline Queue:**
    - Open `https://messaging.noohabdulaal.com` on **Device 2 (Phone)** (even on cellular data!).
-   - Create a second account on Device 2.
-   - Click **Chats → + New**, enter Device 1's name and friend code (`482-910`), and send a message.
-   - Confirm it arrives live on Device 1 with a `✓` checkmark, then reply from Device 1 back to Device 2.
-   - Subsequent messages between the two accounts are automatically **E2E encrypted** (`ECDH P-256` + `AES-256-GCM`) so the relay cannot read them.
-3. **Encrypted `.enc` Backup & Restore:**
-   - Go to **Backup → Back up account**, set a passphrase, and download `messaging-*.enc`.
-   - Open an Incognito window at `https://messaging.noohabdulaal.com`, go to **Backup → Restore account**, try a **wrong** passphrase (should show a clean error), then restore with the right passphrase.
-4. **WebRTC Device Transfer:**
-   - On the receiving device/browser: **Transfer → Receive → Generate pairing code**.
-   - On the sending device: **Transfer → Send** (scan the QR code or enter the 6-digit code), set a passphrase, and click **Send account**.
-   - On HTTPS, **Use STUN** is enabled automatically (`stun:stun.cloudflare.com:3478`). Watch the progress bar complete and decrypt to mount the account.
-5. **Passkey Lock (optional):**
-   - In **Settings → Passkey**, click **Add Passkey** (works over HTTPS on `messaging.noohabdulaal.com`), then **Lock account** and unlock with Face ID / Touch ID / Windows Hello.
+   - Create a second account, click **Chats → + New → Direct**, enter Device 1's name and friend code (`K7M4-P9X2-B6TQ`), and send a message.
+   - Verify it arrives live on Device 1 with a `✓` checkmark (encrypted end-to-end via `chat-lookup` from message #1).
+   - **Test offline delivery:** Close the tab on Device 2, send a message from Device 1, then reopen Device 2 — confirm the queued message arrives automatically and disappears from the relay on `chat-ack`.
+3. **Hybrid Files & Voice Messages:**
+   - Attach a small image/file (`📎`) while both devices are open → confirm it sends via `P2P`.
+   - Record a short voice note (`🎤`) and send while the other device is closed → confirm it uploads encrypted, plays back inline with `<audio controls>` when reopened, and cleans up from `/blob/:id`.
+4. **Group Chats & Key Rotation:**
+   - Click **Chats → + New → Group**, add friend codes (comma-separated), and send a message.
+   - Click **Members** in the group header to confirm admin controls (add member, remove member + automatic key rotation, or leave group).
+5. **Sender-Only Delete & Open-Device Sync:**
+   - Confirm the `×` delete button appears **only** on your own messages (or unsent `pending` messages), never on sent peer messages.
+   - Open the same account on two tabs/devices (via `.enc` backup or **Transfer**), confirm chat history merges automatically, and confirm deleting a message on one removes it on the other without resurrecting on reconnect.
+6. **Encrypted `.enc` Backup & Restore:**
+   - Go to **Backup → Back up account**, download `messaging-*.enc`, then test **Restore account** in an Incognito window (wrong passphrase error first, then right passphrase).
+7. **WebRTC Device Transfer:**
+   - On the receiving device: **Transfer → Receive → Generate pairing code**.
+   - On the sending device: **Transfer → Send**, enter the 6-digit code (or scan QR) and a passphrase, and watch the live progress bar complete.
+   - On HTTPS, **Use STUN** is enabled automatically (`stun:stun.cloudflare.com:3478`).
+8. **Passkey Lock (optional):**
+   - In **Settings → Passkey**, click **Add Passkey**, then **Lock account** and unlock with Face ID / Touch ID / Windows Hello.
 
 ---
 
 ## 5. Notes & Troubleshooting
-- **WebRTC across strict cellular NATs:** If two devices on different cellular networks stall during P2P transfer, configure a **Cloudflare Realtime TURN** server (free up to 1 TB/mo) or use the `.enc` backup file export/import.
-- **Offline message delivery:** Enabled! When a recipient is offline, the relay temporarily queues the message in Durable Object SQLite (auto-expires after 14 days, max 500 messages per friend code), delivers it as soon as they reconnect, and deletes it immediately upon `chat-ack`.
-- **Existing local data:** Because the app is now branded under `messaging_account_registry`, `MSGBKP01`, and `messaging.noohabdulaal.com`, accounts/backups created under earlier prototype names (`zerocloud_*` / `quietbox_*`) are separate — create fresh accounts for production.
-- **WebAuthn origin binding:** Passkeys registered on `localhost` will not transfer to `messaging.noohabdulaal.com` (re-register the Passkey after restoring/transferring the account on the live domain).
+- **Recommended Cloudflare WAF rule:** If you share the URL publicly, add a simple rate-limit rule in the Cloudflare Dashboard on `/blob/*` to prevent bots from spamming requests.
+- **WebRTC across strict cellular NATs:** If two devices on different cellular networks stall during P2P transfer, add a **Cloudflare Realtime TURN** server (free up to 1 TB/mo) or fall back to `.enc` backup file export/import.
+- **WebAuthn origin binding:** Passkeys registered on `localhost` do not transfer to `messaging.noohabdulaal.com` — re-register your Passkey after restoring/transferring on the live domain.
+- **Offline queue & blob limits:** Undelivered offline messages expire after **14 days** (max **500 per friend code**). Blind encrypted `/blob/:id` file drops expire after **7 days** (deleted immediately on download for 1-to-1 chats).
+- **Safari / iOS storage eviction:** Clearing site data or long inactivity can clear IndexedDB — keep periodic `.enc` backups.
+- **Earlier prototype data:** Accounts/backups created under earlier prototype names (`zerocloud_*` / `quietbox_*`) or old 6-digit friend codes are separate — create fresh accounts for production.

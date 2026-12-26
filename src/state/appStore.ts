@@ -117,6 +117,7 @@ const [voiceCallState, setVoiceCallState] = createSignal<VoiceCallSnapshot>({
   peerCode: null,
   peerName: null,
   muted: false,
+  audioBlocked: false,
   startedAt: null,
 });
 
@@ -180,6 +181,10 @@ export function hangupVoiceCallAction() {
 
 export function toggleVoiceMuteAction() {
   voiceCallManager.toggleMute();
+}
+
+export async function resumeVoiceAudioAction() {
+  await voiceCallManager.resumeAudio();
 }
 
 const [initialized, setInitialized] = createSignal(false);

@@ -621,4 +621,110 @@ describe('Messaging (messaging.noohabdulaal.com) Core Suite', () => {
       decryptStreamChunk(tampered, mat.key, mat.ivPrefix)
     ).rejects.toThrow();
   });
+
+  it('relays 1-to-1 voice call-signal packets and serves /turn-credentials', async () => {
+    const instance = startSignalingServer(0);
+    try {
+      if (!instance.server.listening) {
+        await new Promise<void>((res) => instance.server.once('listening', () => res()));
+      }
+      const port = (instance.server.address() as AddressInfo).port;
+      const wsUrl = `ws://127.0.0.1:${port}`;
+      const turnRes = await fetch(`http://127.0.0.1:${port}/turn-credentials`);
+      expect(turnRes.ok).toBe(true);
+      const turnBody = (await turnRes.json()) as { iceServers?: unknown[] };
+      expect(Array.isArray(turnBody.iceServers)).toBe(true);
+      expect(turnBody.iceServers!.length).toBeGreaterThan(0);
+
+      const alice = await generateAccountIdentity();
+      const bob = await generateAccountIdentity();
+
+      const authWs = async (id: typeof alice) => {
+        const ws = new WebSocket(wsUrl);
+        const inbox: Array<Record<string, unknown>> = [];
+        ws.on('message', (d) => inbox.push(JSON.parse(d.toString())));
+        await new Promise<void>((res) => ws.once('open', () => res()));
+        ws.send(
+          JSON.stringify({
+            type: 'chat-auth-request',
+            code: id.friendCode,
+            signingPublicJwk: id.signingPublicJwk,
+            encryptionPublicJwk: id.encryptionPublicJwk,
+          })
+        );
+        await new Promise((r) => setTimeout(r, 40));
+        const ch = inbox.find((m) => m.type === 'chat-challenge');
+        const norm = id.friendCode.replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
+        const sig = await signAuthChallenge(norm, String(ch!.nonce), id.signingPrivateJwk);
+        ws.send(JSON.stringify({ type: 'chat-auth-response', code: id.friendCode, signature: sig }));
+        await new Promise((r) => setTimeout(r, 40));
+        expect(inbox.some((m) => m.type === 'chat-registered')).toBe(true);
+        return { ws, inbox, norm };
+      };
+
+      const a = await authWs(alice);
+      const b = await authWs(bob);
+
+      // 1. Alice sends call offer to online Bob
+      a.ws.send(
+        JSON.stringify({
+          type: 'call-signal',
+          toCode: bob.friendCode,
+          payload: {
+            kind: 'offer',
+            callId: 'call_test_1',
+            fromName: 'Alice',
+            sdp: { type: 'offer', sdp: 'v=0\r\n' },
+          },
+        })
+      );
+      await new Promise((r) => setTimeout(r, 50));
+      const receivedOffer = b.inbox.find(
+        (m) => m.type === 'call-signal' && (m.payload as { kind?: string })?.kind === 'offer'
+      );
+      expect(receivedOffer).toBeDefined();
+      expect(receivedOffer?.fromCode).toBe(a.norm);
+
+      // 2. Bob sends answer back to Alice
+      b.ws.send(
+        JSON.stringify({
+          type: 'call-signal',
+          toCode: alice.friendCode,
+          payload: {
+            kind: 'answer',
+            callId: 'call_test_1',
+            sdp: { type: 'answer', sdp: 'v=0\r\n' },
+          },
+        })
+      );
+      await new Promise((r) => setTimeout(r, 50));
+      expect(
+        a.inbox.some(
+          (m) => m.type === 'call-signal' && (m.payload as { kind?: string })?.kind === 'answer'
+        )
+      ).toBe(true);
+
+      // 3. Calling an offline user returns call-unavailable
+      b.ws.close();
+      await new Promise((r) => setTimeout(r, 50));
+      a.ws.send(
+        JSON.stringify({
+          type: 'call-signal',
+          toCode: bob.friendCode,
+          payload: {
+            kind: 'offer',
+            callId: 'call_test_2',
+            fromName: 'Alice',
+            sdp: { type: 'offer', sdp: 'v=0\r\n' },
+          },
+        })
+      );
+      await new Promise((r) => setTimeout(r, 50));
+      expect(a.inbox.some((m) => m.type === 'call-unavailable')).toBe(true);
+
+      a.ws.close();
+    } finally {
+      instance.close();
+    }
+  });
 });

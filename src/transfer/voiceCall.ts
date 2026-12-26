@@ -12,6 +12,7 @@ export interface VoiceCallSnapshot {
   peerCode: string | null;
   peerName: string | null;
   muted: boolean;
+  audioBlocked: boolean;
   startedAt: number | null;
 }
 
@@ -57,12 +58,15 @@ export class VoiceCallManager {
   } | null = null;
   private pendingIce: RTCIceCandidateInit[] = [];
   private activeCallId: string | null = null;
+  private disconnectGraceTimer: ReturnType<typeof setTimeout> | null = null;
+  private ringTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
 
   private state: VoiceCallSnapshot = {
     status: 'idle',
     peerCode: null,
     peerName: null,
     muted: false,
+    audioBlocked: false,
     startedAt: null,
   };
 
@@ -85,14 +89,87 @@ export class VoiceCallManager {
     this.onStateChange({ ...this.state });
   }
 
+  private clearTimers() {
+    if (this.disconnectGraceTimer) {
+      clearTimeout(this.disconnectGraceTimer);
+      this.disconnectGraceTimer = null;
+    }
+    if (this.ringTimeoutTimer) {
+      clearTimeout(this.ringTimeoutTimer);
+      this.ringTimeoutTimer = null;
+    }
+  }
+
   private ensureAudioElement(): HTMLAudioElement {
     if (!this.remoteAudio) {
       const audio = document.createElement('audio');
       audio.autoplay = true;
       audio.setAttribute('playsinline', 'true');
+      audio.style.display = 'none';
+      if (typeof document !== 'undefined' && document.body) {
+        document.body.appendChild(audio);
+      }
       this.remoteAudio = audio;
     }
     return this.remoteAudio;
+  }
+
+  /**
+   * Unlock/prime audio playback synchronously inside a user click gesture
+   * so iOS Safari and mobile Chrome allow remote WebRTC audio when ontrack fires.
+   */
+  private primeAudioElement() {
+    if (typeof document === 'undefined') return;
+    const audio = this.ensureAudioElement();
+    audio.muted = false;
+    void audio.play().catch(() => {
+      // Expected before srcObject is attached
+    });
+  }
+
+  public async resumeAudio() {
+    if (!this.remoteAudio) return;
+    try {
+      this.remoteAudio.muted = false;
+      await this.remoteAudio.play();
+      this.emit({ audioBlocked: false });
+    } catch {
+      this.onNotice('error', 'Browser blocked audio playback. Check device volume or permissions.');
+    }
+  }
+
+  private markConnected() {
+    if (this.disconnectGraceTimer) {
+      clearTimeout(this.disconnectGraceTimer);
+      this.disconnectGraceTimer = null;
+    }
+    if (this.ringTimeoutTimer) {
+      clearTimeout(this.ringTimeoutTimer);
+      this.ringTimeoutTimer = null;
+    }
+    if (this.state.status !== 'connected') {
+      this.emit({
+        status: 'connected',
+        startedAt: this.state.startedAt ?? Date.now(),
+      });
+    }
+  }
+
+  private scheduleDisconnectCheck(pc: RTCPeerConnection) {
+    if (this.disconnectGraceTimer) return;
+    this.disconnectGraceTimer = setTimeout(() => {
+      this.disconnectGraceTimer = null;
+      if (this.pc !== pc || this.state.status === 'idle') return;
+      if (
+        pc.connectionState === 'disconnected' ||
+        pc.connectionState === 'failed' ||
+        pc.iceConnectionState === 'disconnected' ||
+        pc.iceConnectionState === 'failed'
+      ) {
+        this.onNotice('info', 'Voice call disconnected.');
+        this.reset();
+      }
+    }, 6000);
   }
 
   private async setupPeerConnection(peerCode: string, callId: string): Promise<RTCPeerConnection> {
@@ -113,23 +190,53 @@ export class VoiceCallManager {
       const stream = ev.streams[0] ?? new MediaStream([ev.track]);
       const audio = this.ensureAudioElement();
       audio.srcObject = stream;
-      void audio.play().catch(() => {
-        // Autoplay may already be active from user click gesture
-      });
+      audio.muted = false;
+      void audio
+        .play()
+        .then(() => {
+          if (this.state.audioBlocked) {
+            this.emit({ audioBlocked: false });
+          }
+        })
+        .catch(() => {
+          this.emit({ audioBlocked: true });
+          this.onNotice('info', 'Tap "Enable audio" in the call bar to hear the other person.');
+        });
+    };
+
+    pc.oniceconnectionstatechange = () => {
+      if (this.pc !== pc) return;
+      const iceState = pc.iceConnectionState;
+      if (iceState === 'connected' || iceState === 'completed') {
+        this.markConnected();
+      } else if (iceState === 'disconnected') {
+        this.scheduleDisconnectCheck(pc);
+      } else if (iceState === 'failed') {
+        if (this.state.status !== 'idle') {
+          this.onNotice(
+            'error',
+            'Call failed to connect (network firewall/NAT blocked P2P — TURN relay may be needed).'
+          );
+          this.reset();
+        }
+      }
     };
 
     pc.onconnectionstatechange = () => {
       if (this.pc !== pc) return;
       if (pc.connectionState === 'connected') {
-        this.emit({
-          status: 'connected',
-          startedAt: this.state.startedAt ?? Date.now(),
-        });
-      } else if (
-        pc.connectionState === 'failed' ||
-        pc.connectionState === 'disconnected' ||
-        pc.connectionState === 'closed'
-      ) {
+        this.markConnected();
+      } else if (pc.connectionState === 'disconnected') {
+        this.scheduleDisconnectCheck(pc);
+      } else if (pc.connectionState === 'failed') {
+        if (this.state.status !== 'idle') {
+          this.onNotice(
+            'error',
+            'Call failed to connect (network firewall/NAT blocked P2P — TURN relay may be needed).'
+          );
+          this.reset();
+        }
+      } else if (pc.connectionState === 'closed') {
         if (this.state.status !== 'idle') {
           this.onNotice('info', 'Voice call ended.');
           this.reset();
@@ -151,6 +258,8 @@ export class VoiceCallManager {
       this.onNotice('error', 'Microphone access is not available in this browser.');
       return;
     }
+
+    this.primeAudioElement();
 
     let stream: MediaStream;
     try {
@@ -204,7 +313,15 @@ export class VoiceCallManager {
       if (!sent) {
         this.onNotice('error', 'Relay is offline — cannot place call.');
         this.reset();
+        return;
       }
+
+      this.ringTimeoutTimer = setTimeout(() => {
+        if (this.activeCallId === callId && this.state.status === 'calling') {
+          this.onNotice('info', `No answer from ${peerName}.`);
+          this.hangup();
+        }
+      }, 45_000);
     } catch (err) {
       this.onNotice('error', err instanceof Error ? err.message : 'Failed to start call.');
       this.reset();
@@ -215,6 +332,8 @@ export class VoiceCallManager {
     if (this.state.status !== 'ringing' || !this.pendingOffer) return;
     const incoming = this.pendingOffer;
     this.pendingOffer = null;
+
+    this.primeAudioElement();
 
     let stream: MediaStream;
     try {
@@ -325,13 +444,21 @@ export class VoiceCallManager {
     }
 
     if (payload.kind === 'answer' && this.pc && this.state.status === 'calling') {
+      if (this.ringTimeoutTimer) {
+        clearTimeout(this.ringTimeoutTimer);
+        this.ringTimeoutTimer = null;
+      }
       try {
         this.emit({ status: 'connecting' });
         await this.pc.setRemoteDescription(payload.sdp);
         for (const cand of this.pendingIce.splice(0)) {
           await this.pc.addIceCandidate(cand);
         }
-      } catch {
+      } catch (err) {
+        this.onNotice(
+          'error',
+          err instanceof Error ? `Call setup failed: ${err.message}` : 'Call setup failed.'
+        );
         this.reset();
       }
       return;
@@ -363,6 +490,7 @@ export class VoiceCallManager {
   }
 
   public reset() {
+    this.clearTimers();
     this.activeCallId = null;
     this.pendingOffer = null;
     this.pendingIce = [];
@@ -384,6 +512,7 @@ export class VoiceCallManager {
     }
 
     if (this.remoteAudio) {
+      this.remoteAudio.pause();
       this.remoteAudio.srcObject = null;
     }
 
@@ -392,6 +521,7 @@ export class VoiceCallManager {
       peerCode: null,
       peerName: null,
       muted: false,
+      audioBlocked: false,
       startedAt: null,
     });
   }

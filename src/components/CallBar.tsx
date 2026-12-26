@@ -3,6 +3,7 @@ import {
   acceptVoiceCallAction,
   hangupVoiceCallAction,
   rejectVoiceCallAction,
+  resumeVoiceAudioAction,
   toggleVoiceMuteAction,
   voiceCallState,
 } from '../state/appStore';
@@ -58,6 +59,15 @@ export function CallBar() {
             when={voiceCallState().status === 'ringing'}
             fallback={
               <>
+                <Show when={voiceCallState().audioBlocked}>
+                  <button
+                    type="button"
+                    class="btn btn-accept btn-xs"
+                    onClick={() => void resumeVoiceAudioAction()}
+                  >
+                    Enable audio
+                  </button>
+                </Show>
                 <button
                   type="button"
                   class="btn btn-secondary btn-xs"

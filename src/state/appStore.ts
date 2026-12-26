@@ -1206,6 +1206,65 @@ export async function deleteMessageAction(messageId: string) {
   }
 }
 
+export async function openOrCreateDirectChatAction(peer: {
+  friendCode: string;
+  name?: string;
+  handle?: string;
+  avatarColor?: string;
+  avatarDataUrl?: string;
+}) {
+  const session = activeDbSession;
+  const identity = activeIdentity();
+  if (!session || !identity) return;
+
+  const targetNorm = normalizeFriendCode(peer.friendCode);
+  if (!targetNorm || targetNorm === normalizeFriendCode(identity.friendCode)) return;
+
+  const allChats = await session.listChats();
+  const existing = allChats.find(
+    (c) => !c.isGroup && normalizeFriendCode(c.peerFriendCode) === targetNorm
+  );
+
+  if (existing) {
+    const loaded = await session.listMessagesForChat(
+      existing.id,
+      identity.signingPublicJwk
+    );
+    batch(() => {
+      setSelectedChatId(existing.id);
+      setMessages(loaded);
+    });
+    return;
+  }
+
+  const palette = ['#10b981', '#3b82f6', '#f59e0b', '#ec4899', '#8b5cf6', '#14b8a6'];
+  const color =
+    peer.avatarColor || palette[Math.floor(Math.random() * palette.length)];
+  const now = Date.now();
+  const displayName = peer.name?.trim() || peer.friendCode;
+
+  const newChat: ChatThread = {
+    id: `chat_${bytesToHex(randomBytes(6))}`,
+    peerName: displayName,
+    peerHandle: peer.handle || normalizeHandle('', displayName),
+    peerFriendCode: peer.friendCode.trim().toUpperCase(),
+    peerAvatarDataUrl: peer.avatarDataUrl,
+    avatarColor: color,
+    lastMessagePreview: 'No messages yet',
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  await session.saveChat(newChat);
+  const updatedChats = await session.listChats();
+  batch(() => {
+    setChats(updatedChats);
+    setSelectedChatId(newChat.id);
+    setMessages([]);
+  });
+  await refreshStorageEstimate();
+}
+
 export async function createNewChatThread(
   peerName: string,
   peerFriendCode: string

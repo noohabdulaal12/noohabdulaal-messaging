@@ -13,6 +13,7 @@ import {
   joinGroupByInviteCodeAction,
   leaveGroupAction,
   messages,
+  openOrCreateDirectChatAction,
   removeGroupMemberAction,
   resyncGroupAction,
   seedSampleChatsAction,
@@ -146,23 +147,54 @@ export function ChatWorkspace() {
       return;
     }
 
+    let stream: MediaStream;
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    } catch (err) {
+      stopRecordingResources();
+      const e = err as { name?: string; message?: string };
+      if (e?.name === 'NotFoundError') {
+        showToast('error', 'No microphone found on this device.');
+      } else if (e?.name === 'NotReadableError') {
+        showToast('error', 'Microphone is busy (in use by another app).');
+      } else if (e?.name === 'NotAllowedError' || e?.name === 'PermissionDeniedError') {
+        showToast(
+          'error',
+          'Microphone blocked — allow microphone in your browser site settings for messaging.noohabdulaal.com.'
+        );
+      } else {
+        showToast('error', `Microphone error: ${e?.name || e?.message || 'unknown'}`);
+      }
+      return;
+    }
+
+    try {
       recordStream = stream;
       recordingChunks = [];
       discardOnStop = false;
 
-      const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
-        ? 'audio/webm;codecs=opus'
-        : MediaRecorder.isTypeSupported('audio/webm')
-          ? 'audio/webm'
-          : MediaRecorder.isTypeSupported('audio/mp4')
-            ? 'audio/mp4'
-            : '';
-
-      const recorder = mimeType
-        ? new MediaRecorder(stream, { mimeType })
-        : new MediaRecorder(stream);
+      const preferredTypes = [
+        'audio/webm;codecs=opus',
+        'audio/webm',
+        'audio/mp4',
+        'audio/aac',
+      ];
+      let recorder: MediaRecorder | null = null;
+      let chosenMime = '';
+      for (const candidate of preferredTypes) {
+        if (typeof MediaRecorder.isTypeSupported === 'function' && MediaRecorder.isTypeSupported(candidate)) {
+          try {
+            recorder = new MediaRecorder(stream, { mimeType: candidate });
+            chosenMime = candidate;
+            break;
+          } catch {
+            // try next codec
+          }
+        }
+      }
+      if (!recorder) {
+        recorder = new MediaRecorder(stream);
+      }
 
       mediaRecorder = recorder;
 
@@ -175,12 +207,12 @@ export function ChatWorkspace() {
       recorder.onstop = () => {
         const shouldDiscard = discardOnStop;
         const chunks = recordingChunks;
-        const finalMime = recorder.mimeType || mimeType || 'audio/webm';
+        const finalMime = recorder!.mimeType || chosenMime || 'audio/webm';
         stopRecordingResources();
 
         if (shouldDiscard || chunks.length === 0) return;
 
-        const ext = finalMime.includes('mp4') ? 'm4a' : 'webm';
+        const ext = finalMime.includes('mp4') || finalMime.includes('aac') ? 'm4a' : 'webm';
         const blob = new Blob(chunks, { type: finalMime });
         const voiceFile = new File([blob], `voice-${Date.now()}.${ext}`, {
           type: finalMime.split(';')[0] || 'audio/webm',
@@ -200,9 +232,10 @@ export function ChatWorkspace() {
       recordTimer = setInterval(() => {
         setRecordSeconds((s) => s + 1);
       }, 1000);
-    } catch {
+    } catch (err) {
       stopRecordingResources();
-      showToast('error', 'Microphone permission denied.');
+      const e = err as { name?: string; message?: string };
+      showToast('error', `Voice recording failed: ${e?.message || e?.name || 'unsupported'}`);
     }
   };
 
@@ -612,18 +645,39 @@ export function ChatWorkspace() {
                                 <span class="role-chip">Admin</span>
                               </Show>
                             </div>
-                            <Show when={isCurrentUserGroupAdmin() && !isSelf()}>
-                              <button
-                                type="button"
-                                class="btn btn-ghost btn-xs text-danger"
-                                disabled={groupBusy()}
-                                onClick={() =>
-                                  void handleRemoveGroupMember(member.friendCode)
-                                }
-                              >
-                                Remove
-                              </button>
-                            </Show>
+                            <div class="row-actions">
+                              <Show when={!isSelf()}>
+                                <button
+                                  type="button"
+                                  class="btn btn-secondary btn-xs"
+                                  onClick={() => {
+                                    setShowGroupInfo(false);
+                                    setMobileShowMessages(true);
+                                    void openOrCreateDirectChatAction({
+                                      friendCode: member.friendCode,
+                                      name: member.name,
+                                      handle: member.handle,
+                                      avatarColor: member.avatarColor,
+                                      avatarDataUrl: member.avatarDataUrl,
+                                    });
+                                  }}
+                                >
+                                  Message
+                                </button>
+                              </Show>
+                              <Show when={isCurrentUserGroupAdmin() && !isSelf()}>
+                                <button
+                                  type="button"
+                                  class="btn btn-ghost btn-xs text-danger"
+                                  disabled={groupBusy()}
+                                  onClick={() =>
+                                    void handleRemoveGroupMember(member.friendCode)
+                                  }
+                                >
+                                  Remove
+                                </button>
+                              </Show>
+                            </div>
                           </div>
                         );
                       }}
@@ -685,7 +739,22 @@ export function ChatWorkspace() {
                           <Show
                             when={chat().isGroup && msg.sender === 'peer' && msg.senderName}
                           >
-                            <div class="group-sender-label">{msg.senderName}</div>
+                            <button
+                              type="button"
+                              class="group-sender-label group-sender-btn"
+                              title="Direct message this person"
+                              onClick={() => {
+                                if (!msg.senderFriendCode) return;
+                                setShowGroupInfo(false);
+                                setMobileShowMessages(true);
+                                void openOrCreateDirectChatAction({
+                                  friendCode: msg.senderFriendCode,
+                                  name: msg.senderName,
+                                });
+                              }}
+                            >
+                              {msg.senderName}
+                            </button>
                           </Show>
 
                           <Show when={msg.attachment}>

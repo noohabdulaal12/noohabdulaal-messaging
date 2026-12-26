@@ -155,8 +155,20 @@ export class VoiceCallManager {
     let stream: MediaStream;
     try {
       stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    } catch {
-      this.onNotice('error', 'Microphone permission denied.');
+    } catch (err) {
+      const e = err as { name?: string; message?: string };
+      if (e?.name === 'NotFoundError') {
+        this.onNotice('error', 'No microphone found on this device.');
+      } else if (e?.name === 'NotReadableError') {
+        this.onNotice('error', 'Microphone is busy (in use by another app).');
+      } else if (e?.name === 'NotAllowedError' || e?.name === 'PermissionDeniedError') {
+        this.onNotice(
+          'error',
+          'Microphone blocked — allow microphone access in your browser site settings.'
+        );
+      } else {
+        this.onNotice('error', `Microphone error: ${e?.name || e?.message || 'unknown'}`);
+      }
       return;
     }
 
@@ -207,8 +219,13 @@ export class VoiceCallManager {
     let stream: MediaStream;
     try {
       stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    } catch {
-      this.onNotice('error', 'Microphone permission denied.');
+    } catch (err) {
+      const e = err as { name?: string; message?: string };
+      const msg =
+        e?.name === 'NotAllowedError' || e?.name === 'PermissionDeniedError'
+          ? 'Microphone blocked — allow microphone access in your browser site settings.'
+          : `Microphone error: ${e?.name || e?.message || 'denied'}`;
+      this.onNotice('error', msg);
       this.sendSignal(incoming.fromCode, { kind: 'reject', callId: incoming.callId });
       this.reset();
       return;

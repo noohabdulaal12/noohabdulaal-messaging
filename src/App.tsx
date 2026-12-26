@@ -1,4 +1,4 @@
-import { Match, onMount, Show, Switch } from 'solid-js';
+import { createSignal, Match, onMount, Show, Switch } from 'solid-js';
 import { AccountSidebar } from './components/AccountSidebar';
 import { BackupRestorePanel } from './components/BackupRestorePanel';
 import { ChatWorkspace } from './components/ChatWorkspace';
@@ -21,6 +21,8 @@ import {
 } from './state/appStore';
 
 export function App() {
+  const [sidebarOpen, setSidebarOpen] = createSignal(false);
+
   onMount(() => {
     void initializeApp();
   });
@@ -38,11 +40,19 @@ export function App() {
 
   return (
     <div class="app-shell">
-      <AccountSidebar />
+      <AccountSidebar open={sidebarOpen()} onClose={() => setSidebarOpen(false)} />
 
       <main class="workspace">
         <header class="topbar">
           <div class="topbar-left">
+            <button
+              type="button"
+              class="btn btn-ghost btn-menu mobile-only"
+              onClick={() => setSidebarOpen((v) => !v)}
+              aria-label="Toggle accounts menu"
+            >
+              ☰
+            </button>
             <Show
               when={activeIdentity()}
               fallback={<span class="muted">Messaging</span>}

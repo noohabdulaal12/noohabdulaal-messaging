@@ -15,66 +15,90 @@ function getInitials(name: string): string {
   return (name.slice(0, 2) || 'MS').toUpperCase();
 }
 
-export function AccountSidebar() {
+export interface AccountSidebarProps {
+  open?: boolean;
+  onClose?: () => void;
+}
+
+export function AccountSidebar(props: AccountSidebarProps) {
   return (
-    <aside class="sidebar">
-      <div class="brand-header">
-        <div class="brand-mark">M</div>
-        <span class="brand-title">Messaging</span>
-      </div>
+    <>
+      <Show when={props.open}>
+        <div class="sidebar-backdrop" onClick={() => props.onClose?.()} />
+      </Show>
+      <aside class="sidebar" classList={{ 'mobile-open': Boolean(props.open) }}>
+        <div class="brand-header">
+          <div class="brand-mark">M</div>
+          <span class="brand-title">Messaging</span>
+          <button
+            type="button"
+            class="btn-close mobile-only sidebar-close"
+            onClick={() => props.onClose?.()}
+            aria-label="Close accounts menu"
+          >
+            ✕
+          </button>
+        </div>
 
-      <div class="sidebar-label">Accounts</div>
+        <div class="sidebar-label">Accounts</div>
 
-      <div class="account-list">
-        <Show
-          when={accounts().length > 0}
-          fallback={
-            <div class="empty-accounts">No accounts yet.</div>
-          }
-        >
-          <For each={accounts()}>
-            {(acct) => {
-              const isMounted = () => activeIdentity()?.accountId === acct.accountId;
-              const isPendingUnlock = () =>
-                pendingUnlockAccount()?.accountId === acct.accountId;
+        <div class="account-list">
+          <Show
+            when={accounts().length > 0}
+            fallback={
+              <div class="empty-accounts">No accounts yet.</div>
+            }
+          >
+            <For each={accounts()}>
+              {(acct) => {
+                const isMounted = () => activeIdentity()?.accountId === acct.accountId;
+                const isPendingUnlock = () =>
+                  pendingUnlockAccount()?.accountId === acct.accountId;
 
-              return (
-                <button
-                  type="button"
-                  class="account-item"
-                  classList={{
-                    active: isMounted(),
-                    pending: isPendingUnlock() && !isMounted(),
-                  }}
-                  onClick={() => void selectOrPromptAccount(acct.accountId)}
-                >
-                  <div
-                    class="avatar"
-                    style={{ 'background-color': acct.avatarColor }}
+                return (
+                  <button
+                    type="button"
+                    class="account-item"
+                    classList={{
+                      active: isMounted(),
+                      pending: isPendingUnlock() && !isMounted(),
+                    }}
+                    onClick={() => {
+                      props.onClose?.();
+                      void selectOrPromptAccount(acct.accountId);
+                    }}
                   >
-                    {getInitials(acct.displayName)}
-                  </div>
-                  <div class="account-item-info">
-                    <span class="account-item-name">{acct.displayName}</span>
-                    <span class="account-item-handle">{acct.handle}</span>
-                  </div>
-                  <Show when={(acct.hasPin || acct.hasPasskey) && !isMounted()}>
-                    <span class="account-lock" title="Locked">●</span>
-                  </Show>
-                </button>
-              );
-            }}
-          </For>
-        </Show>
-      </div>
+                    <div
+                      class="avatar"
+                      style={{ 'background-color': acct.avatarColor }}
+                    >
+                      {getInitials(acct.displayName)}
+                    </div>
+                    <div class="account-item-info">
+                      <span class="account-item-name">{acct.displayName}</span>
+                      <span class="account-item-handle">{acct.handle}</span>
+                    </div>
+                    <Show when={(acct.hasPin || acct.hasPasskey) && !isMounted()}>
+                      <span class="account-lock" title="Locked">●</span>
+                    </Show>
+                  </button>
+                );
+              }}
+            </For>
+          </Show>
+        </div>
 
-      <button
-        type="button"
-        class="btn btn-secondary btn-full"
-        onClick={() => setShowOnboardingModal(true)}
-      >
-        + New account
-      </button>
-    </aside>
+        <button
+          type="button"
+          class="btn btn-secondary btn-full"
+          onClick={() => {
+            props.onClose?.();
+            setShowOnboardingModal(true);
+          }}
+        >
+          + New account
+        </button>
+      </aside>
+    </>
   );
 }

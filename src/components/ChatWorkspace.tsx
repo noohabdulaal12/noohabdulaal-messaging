@@ -83,6 +83,9 @@ export function ChatWorkspace() {
   const [newPeerName, setNewPeerName] = createSignal('');
   const [newPeerCode, setNewPeerCode] = createSignal('');
 
+  // Mobile chat pane toggle: false = show chat list, true = show open conversation
+  const [mobileShowMessages, setMobileShowMessages] = createSignal(false);
+
   // Group management drawer state
   const [showGroupInfo, setShowGroupInfo] = createSignal(false);
   const [addMemberCode, setAddMemberCode] = createSignal('');
@@ -217,6 +220,7 @@ export function ChatWorkspace() {
       setNewPeerName('');
       setNewPeerCode('');
       setShowNewChatForm(false);
+      setMobileShowMessages(true);
     } catch (err) {
       showToast('error', err instanceof Error ? err.message : String(err));
     }
@@ -290,7 +294,10 @@ export function ChatWorkspace() {
   };
 
   return (
-    <div class="chat-layout">
+    <div
+      class="chat-layout"
+      classList={{ 'mobile-in-chat': mobileShowMessages() && Boolean(selectedChat()) }}
+    >
       <div class="chat-list-pane">
         <div class="pane-header">
           <h3>Chats</h3>
@@ -371,6 +378,7 @@ export function ChatWorkspace() {
                   classList={{ active: selectedChatId() === chat.id }}
                   onClick={() => {
                     setShowGroupInfo(false);
+                    setMobileShowMessages(true);
                     void selectChatThread(chat.id);
                   }}
                 >
@@ -407,6 +415,14 @@ export function ChatWorkspace() {
             <>
               <div class="chat-stage-header">
                 <div class="chat-peer-summary">
+                  <button
+                    type="button"
+                    class="btn btn-ghost btn-back mobile-only"
+                    onClick={() => setMobileShowMessages(false)}
+                    aria-label="Back to chats"
+                  >
+                    ←
+                  </button>
                   <div
                     class="avatar avatar-sm"
                     style={{ 'background-color': chat().avatarColor }}

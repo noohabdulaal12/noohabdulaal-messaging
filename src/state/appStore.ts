@@ -1276,7 +1276,7 @@ export async function resyncGroupAction(groupId: string) {
   showToast('success', `Re-sent group info to ${(groupChat.groupMembers?.length ?? 1) - 1} member(s)`);
 }
 
-export async function addGroupMemberAction(groupId: string, rawCode: string) {
+export async function addGroupMemberAction(groupId: string, rawCodes: string) {
   const session = activeDbSession;
   const identity = activeIdentity();
   if (!session || !identity) return;
@@ -1290,75 +1290,100 @@ export async function addGroupMemberAction(groupId: string, rawCode: string) {
     throw new Error('Only group admins can add members.');
   }
 
-  const cleanCode = rawCode.trim().toUpperCase();
-  const normNew = normalizeFriendCode(cleanCode);
-  if (normNew.length < 4) throw new Error('Enter a valid friend code.');
-
   const existingMembers = groupChat.groupMembers ?? [];
-  if (existingMembers.some((m) => normalizeFriendCode(m.friendCode) === normNew)) {
-    throw new Error('That member is already in the group.');
+  const existingNorms = new Set(
+    existingMembers.map((m) => normalizeFriendCode(m.friendCode))
+  );
+
+  const parsedCodes = rawCodes
+    .split(/[\s,;]+/)
+    .map((s) => s.trim().toUpperCase())
+    .filter((s) => normalizeFriendCode(s).length >= 4);
+
+  const uniqueNewCodes: string[] = [];
+  const seenNew = new Set<string>();
+  for (const code of parsedCodes) {
+    const norm = normalizeFriendCode(code);
+    if (norm === ownNorm || existingNorms.has(norm) || seenNew.has(norm)) continue;
+    seenNew.add(norm);
+    uniqueNewCodes.push(code);
+  }
+
+  if (uniqueNewCodes.length === 0) {
+    throw new Error('Select or enter at least one new member friend code.');
   }
 
   const now = Date.now();
-  const resolvedNewMember = resolveKnownMemberInfo(cleanCode, identity, chats());
-  const newMembers: GroupMember[] = [...existingMembers, resolvedNewMember];
+  const currentChats = chats();
+  const resolvedAdded = uniqueNewCodes.map((code) =>
+    resolveKnownMemberInfo(code, identity, currentChats)
+  );
+  const newMembers: GroupMember[] = [...existingMembers, ...resolvedAdded];
   const newAdmins = groupChat.groupAdmins ?? [ownNorm];
+
+  const addedLabel =
+    resolvedAdded.length === 1
+      ? resolvedAdded[0].name
+      : `${resolvedAdded.length} members`;
 
   const updatedGroup: ChatThread = {
     ...groupChat,
     groupMembers: newMembers,
     groupAdmins: newAdmins,
     peerHandle: `${newMembers.length} members`,
-    lastMessagePreview: `Added ${resolvedNewMember.name}`,
+    lastMessagePreview: `Added ${addedLabel}`,
     updatedAt: now,
   };
 
   await session.saveChat(updatedGroup);
   setChats(await session.listChats());
 
-  // Send encrypted group-invite to the newly added member
-  const lookup = await liveMessenger.lookupPeerKeys(cleanCode);
-  let encryptedInvite: Awaited<ReturnType<typeof encryptJsonWithVaultKey>> | undefined;
-  if (lookup?.encryptionPublicJwk) {
-    const sharedKey = await derivePeerSharedKey(
-      identity.encryptionPrivateJwk,
-      lookup.encryptionPublicJwk
-    );
-    encryptedInvite = await encryptJsonWithVaultKey(
-      {
-        groupId: updatedGroup.groupId ?? updatedGroup.id,
-        groupName: updatedGroup.peerName,
-        groupKeyBase64: updatedGroup.groupKeyBase64,
-        groupMembers: newMembers,
-        groupAdmins: newAdmins,
-      },
-      sharedKey
-    );
-  }
+  // Send encrypted group-invite to every newly added member
   const inviteSig = await signMessageContent(
     `group-invite:${updatedGroup.groupId ?? updatedGroup.id}`,
     now,
     identity.signingPrivateJwk
   );
-  liveMessenger.send({
-    type: 'group-invite',
-    messageId: `ginv_${bytesToHex(randomBytes(6))}`,
-    toFriendCode: cleanCode,
-    fromFriendCode: identity.friendCode,
-    fromName: identity.displayName,
-    fromHandle: identity.handle,
-    fromAvatarColor: identity.avatarColor,
-    fromSigningPublicJwk: identity.signingPublicJwk,
-    fromEncryptionPublicJwk: identity.encryptionPublicJwk,
-    groupId: encryptedInvite ? undefined : updatedGroup.groupId ?? updatedGroup.id,
-    groupName: encryptedInvite ? undefined : updatedGroup.peerName,
-    groupKeyBase64: encryptedInvite ? undefined : updatedGroup.groupKeyBase64,
-    groupMembers: encryptedInvite ? undefined : newMembers,
-    groupAdmins: encryptedInvite ? undefined : newAdmins,
-    encryptedPayload: encryptedInvite,
-    timestamp: now,
-    signature: inviteSig,
-  });
+
+  for (const added of resolvedAdded) {
+    const lookup = await liveMessenger.lookupPeerKeys(added.friendCode);
+    let encryptedInvite: Awaited<ReturnType<typeof encryptJsonWithVaultKey>> | undefined;
+    if (lookup?.encryptionPublicJwk) {
+      const sharedKey = await derivePeerSharedKey(
+        identity.encryptionPrivateJwk,
+        lookup.encryptionPublicJwk
+      );
+      encryptedInvite = await encryptJsonWithVaultKey(
+        {
+          groupId: updatedGroup.groupId ?? updatedGroup.id,
+          groupName: updatedGroup.peerName,
+          groupKeyBase64: updatedGroup.groupKeyBase64,
+          groupMembers: newMembers,
+          groupAdmins: newAdmins,
+        },
+        sharedKey
+      );
+    }
+    liveMessenger.send({
+      type: 'group-invite',
+      messageId: `ginv_${bytesToHex(randomBytes(6))}`,
+      toFriendCode: added.friendCode,
+      fromFriendCode: identity.friendCode,
+      fromName: identity.displayName,
+      fromHandle: identity.handle,
+      fromAvatarColor: identity.avatarColor,
+      fromSigningPublicJwk: identity.signingPublicJwk,
+      fromEncryptionPublicJwk: identity.encryptionPublicJwk,
+      groupId: encryptedInvite ? undefined : updatedGroup.groupId ?? updatedGroup.id,
+      groupName: encryptedInvite ? undefined : updatedGroup.peerName,
+      groupKeyBase64: encryptedInvite ? undefined : updatedGroup.groupKeyBase64,
+      groupMembers: encryptedInvite ? undefined : newMembers,
+      groupAdmins: encryptedInvite ? undefined : newAdmins,
+      encryptedPayload: encryptedInvite,
+      timestamp: now,
+      signature: inviteSig,
+    });
+  }
 
   // Notify existing members of updated member list
   await sendGroupUpdateToMembers(
@@ -1370,7 +1395,7 @@ export async function addGroupMemberAction(groupId: string, rawCode: string) {
     newAdmins,
     now
   );
-  showToast('success', `Added ${cleanCode} to ${updatedGroup.peerName}`);
+  showToast('success', `Added ${addedLabel} to ${updatedGroup.peerName}`);
 }
 
 export async function removeGroupMemberAction(groupId: string, memberCode: string) {

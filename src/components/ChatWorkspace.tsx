@@ -21,7 +21,6 @@ import {
   openOrCreateDirectChatAction,
   removeContactAction,
   removeGroupMemberAction,
-  resyncGroupAction,
   selectChatThread,
   selectedChat,
   selectedChatId,
@@ -108,6 +107,7 @@ export function ChatWorkspace() {
   const [showGroupInfo, setShowGroupInfo] = createSignal(false);
   const [showPeerInfo, setShowPeerInfo] = createSignal(false);
   const [addMemberCode, setAddMemberCode] = createSignal('');
+  const [selectedAddMemberCodes, setSelectedAddMemberCodes] = createSignal<string[]>([]);
   const [groupBusy, setGroupBusy] = createSignal(false);
 
   // Voice message recorder state
@@ -411,14 +411,44 @@ export function ChatWorkspace() {
     return admins.includes(normalizeCode(id.friendCode));
   };
 
+  const toggleAddMemberContact = (friendCode: string) => {
+    const norm = normalizeCode(friendCode);
+    setSelectedAddMemberCodes((prev) =>
+      prev.some((c) => normalizeCode(c) === norm)
+        ? prev.filter((c) => normalizeCode(c) !== norm)
+        : [...prev, friendCode]
+    );
+  };
+
+  const addableGroupContacts = () => {
+    const chat = selectedChat();
+    if (!chat?.isGroup) return [];
+    const existingNorms = new Set(
+      (chat.groupMembers ?? []).map((m) => normalizeCode(m.friendCode))
+    );
+    return contacts().filter(
+      (c) =>
+        !isCodeBlocked(c.friendCode) &&
+        !existingNorms.has(normalizeCode(c.friendCode))
+    );
+  };
+
   const handleAddGroupMember = async (e: SubmitEvent) => {
     e.preventDefault();
     const chat = selectedChat();
-    if (!chat?.isGroup || !addMemberCode().trim()) return;
+    const combined = [
+      ...selectedAddMemberCodes(),
+      ...addMemberCode()
+        .split(/[\s,;]+/)
+        .map((s) => s.trim())
+        .filter(Boolean),
+    ].join(', ');
+    if (!chat?.isGroup || !combined) return;
     setGroupBusy(true);
     try {
-      await addGroupMemberAction(chat.id, addMemberCode());
+      await addGroupMemberAction(chat.id, combined);
       setAddMemberCode('');
+      setSelectedAddMemberCodes([]);
     } catch (err) {
       showToast('error', err instanceof Error ? err.message : String(err));
     } finally {
@@ -1212,40 +1242,79 @@ export function ChatWorkspace() {
 
                   <Show when={isCurrentUserGroupAdmin()}>
                     <form
-                      class="inline-form"
+                      class="form-stack"
                       onSubmit={(e) => void handleAddGroupMember(e)}
                     >
-                      <input
-                        type="text"
-                        placeholder="Add member friend code..."
-                        value={addMemberCode()}
-                        onInput={(e) => setAddMemberCode(e.currentTarget.value)}
-                      />
-                      <button
-                        type="submit"
-                        class="btn btn-primary btn-xs"
-                        disabled={groupBusy() || !addMemberCode().trim()}
-                      >
-                        Add
-                      </button>
-                      <button
-                        type="button"
-                        class="btn btn-secondary btn-xs"
-                        disabled={groupBusy()}
-                        onClick={() => void handleCopyGroupInvite(chat().id)}
-                        title="Copy shareable GRP1 group invite code"
-                      >
-                        Copy code
-                      </button>
-                      <button
-                        type="button"
-                        class="btn btn-secondary btn-xs"
-                        disabled={groupBusy()}
-                        onClick={() => void resyncGroupAction(chat().id)}
-                        title="Re-send group key and member list to everyone"
-                      >
-                        Resync
-                      </button>
+                      <Show when={addableGroupContacts().length > 0}>
+                        <div class="contact-picker">
+                          <div class="muted-xs">
+                            Add from contacts ({selectedAddMemberCodes().length} selected)
+                          </div>
+                          <div class="contact-picker-list">
+                            <For each={addableGroupContacts()}>
+                              {(contact) => {
+                                const checked = () =>
+                                  selectedAddMemberCodes().some(
+                                    (c) =>
+                                      normalizeCode(c) ===
+                                      normalizeCode(contact.friendCode)
+                                  );
+                                return (
+                                  <label class="contact-pick-item">
+                                    <input
+                                      type="checkbox"
+                                      checked={checked()}
+                                      onChange={() =>
+                                        toggleAddMemberContact(contact.friendCode)
+                                      }
+                                    />
+                                    <div class="contact-pick-info">
+                                      <span class="contact-pick-name">
+                                        {contact.displayName}
+                                      </span>
+                                      <span class="muted-xs mono contact-pick-code">
+                                        #{contact.friendCode}
+                                      </span>
+                                    </div>
+                                  </label>
+                                );
+                              }}
+                            </For>
+                          </div>
+                        </div>
+                      </Show>
+                      <div class="inline-form">
+                        <input
+                          type="text"
+                          placeholder={
+                            addableGroupContacts().length > 0
+                              ? 'Other friend codes (comma-separated)...'
+                              : 'Add friend codes (comma-separated)...'
+                          }
+                          value={addMemberCode()}
+                          onInput={(e) => setAddMemberCode(e.currentTarget.value)}
+                        />
+                        <button
+                          type="submit"
+                          class="btn btn-primary btn-xs"
+                          disabled={
+                            groupBusy() ||
+                            (!addMemberCode().trim() &&
+                              selectedAddMemberCodes().length === 0)
+                          }
+                        >
+                          Add
+                        </button>
+                        <button
+                          type="button"
+                          class="btn btn-secondary btn-xs"
+                          disabled={groupBusy()}
+                          onClick={() => void handleCopyGroupInvite(chat().id)}
+                          title="Copy shareable GRP1 group invite code"
+                        >
+                          Copy code
+                        </button>
+                      </div>
                     </form>
                   </Show>
                 </div>

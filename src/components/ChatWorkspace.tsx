@@ -295,6 +295,19 @@ export function ChatWorkspace() {
     }
   };
 
+  const resolveDisplayNameForCode = (code: string, fallbackName: string): string => {
+    const norm = normalizeCode(code);
+    if (fallbackName && normalizeCode(fallbackName) !== norm) {
+      return fallbackName;
+    }
+    const contact = contacts().find((c) => normalizeCode(c.friendCode) === norm);
+    if (contact?.displayName) return contact.displayName;
+    const dm = chats().find(
+      (c) => !c.isGroup && normalizeCode(c.peerFriendCode) === norm
+    );
+    return dm?.peerName || fallbackName || code;
+  };
+
   const copyPeerCode = async (code: string, name?: string) => {
     const label = name ? `${name}'s code (#${code})` : `#${code}`;
     try {
@@ -511,8 +524,12 @@ export function ChatWorkspace() {
                             checked={checked()}
                             onChange={() => toggleGroupContact(contact.friendCode)}
                           />
-                          <span class="contact-pick-name">{contact.displayName}</span>
-                          <span class="muted-xs mono">#{contact.friendCode}</span>
+                          <div class="contact-pick-info">
+                            <span class="contact-pick-name">{contact.displayName}</span>
+                            <span class="muted-xs mono contact-pick-code">
+                              #{contact.friendCode}
+                            </span>
+                          </div>
                         </label>
                       );
                     }}
@@ -1021,11 +1038,14 @@ export function ChatWorkspace() {
                             .includes(normalizeCode(member.friendCode)) ||
                           Boolean(member.isAdmin);
 
+                        const memberDisplayName = () =>
+                          resolveDisplayNameForCode(member.friendCode, member.name);
+
                         return (
                           <div class="group-member-row">
                             <div class="group-member-info">
                               <span class="group-member-name">
-                                {member.name}
+                                {memberDisplayName()}
                                 {isSelf() ? ' (you)' : ''}
                               </span>
                               <button
@@ -1033,7 +1053,7 @@ export function ChatWorkspace() {
                                 class="code-chip"
                                 title="Copy friend code"
                                 onClick={() =>
-                                  void copyPeerCode(member.friendCode, member.name)
+                                  void copyPeerCode(member.friendCode, memberDisplayName())
                                 }
                               >
                                 #{member.friendCode}

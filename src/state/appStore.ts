@@ -850,6 +850,28 @@ export async function selectChatThread(chatId: string) {
   setMessages(loaded);
 }
 
+function resolveKnownMemberInfo(
+  code: string,
+  identity: AccountIdentityProfile,
+  existingChats: ChatThread[]
+): GroupMember {
+  const norm = normalizeFriendCode(code);
+  const contact = (identity.contacts ?? []).find(
+    (c) => normalizeFriendCode(c.friendCode) === norm
+  );
+  const dm = existingChats.find(
+    (c) => !c.isGroup && normalizeFriendCode(c.peerFriendCode) === norm
+  );
+  return {
+    friendCode: contact?.friendCode ?? dm?.peerFriendCode ?? code,
+    name: contact?.displayName || dm?.peerName || code,
+    handle: contact?.handle ?? dm?.peerHandle,
+    avatarColor: contact?.avatarColor ?? dm?.avatarColor,
+    avatarDataUrl: contact?.avatarDataUrl ?? dm?.peerAvatarDataUrl,
+    isAdmin: false,
+  };
+}
+
 export async function createGroupChatAction(
   groupName: string,
   rawMemberCodes: string
@@ -881,6 +903,7 @@ export async function createGroupChatAction(
     throw new Error('Add at least one member friend code.');
   }
 
+  const existingChatsForLookup = await session.listChats();
   const groupId = `grp_${bytesToHex(randomBytes(6))}`;
   const groupKeyRaw = randomBytes(32);
   const groupKeyBase64 = bytesToBase64(groupKeyRaw);
@@ -890,13 +913,12 @@ export async function createGroupChatAction(
       name: identity.displayName,
       handle: identity.handle,
       avatarColor: identity.avatarColor,
+      avatarDataUrl: identity.avatarDataUrl,
       isAdmin: true,
     },
-    ...uniqueCodes.map((code) => ({
-      friendCode: code,
-      name: code,
-      isAdmin: false,
-    })),
+    ...uniqueCodes.map((code) =>
+      resolveKnownMemberInfo(code, identity, existingChatsForLookup)
+    ),
   ];
 
   const palette = ['#6366f1', '#10b981', '#3b82f6', '#f59e0b', '#ec4899', '#14b8a6'];
@@ -1206,10 +1228,8 @@ export async function addGroupMemberAction(groupId: string, rawCode: string) {
   }
 
   const now = Date.now();
-  const newMembers: GroupMember[] = [
-    ...existingMembers,
-    { friendCode: cleanCode, name: cleanCode, isAdmin: false },
-  ];
+  const resolvedNewMember = resolveKnownMemberInfo(cleanCode, identity, chats());
+  const newMembers: GroupMember[] = [...existingMembers, resolvedNewMember];
   const newAdmins = groupChat.groupAdmins ?? [ownNorm];
 
   const updatedGroup: ChatThread = {
@@ -1217,7 +1237,7 @@ export async function addGroupMemberAction(groupId: string, rawCode: string) {
     groupMembers: newMembers,
     groupAdmins: newAdmins,
     peerHandle: `${newMembers.length} members`,
-    lastMessagePreview: `Added ${cleanCode}`,
+    lastMessagePreview: `Added ${resolvedNewMember.name}`,
     updatedAt: now,
   };
 

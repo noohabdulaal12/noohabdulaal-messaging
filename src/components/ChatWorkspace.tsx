@@ -32,6 +32,7 @@ import {
   toggleBlockCodeAction,
   toggleMuteChatAction,
   toggleMuteContactAction,
+  updateContactAction,
   voiceCallState,
 } from '../state/appStore';
 
@@ -95,6 +96,9 @@ export function ChatWorkspace() {
   const [showAddContactForm, setShowAddContactForm] = createSignal(false);
   const [contactName, setContactName] = createSignal('');
   const [contactCode, setContactCode] = createSignal('');
+  const [editingContactCode, setEditingContactCode] = createSignal<string | null>(null);
+  const [editContactName, setEditContactName] = createSignal('');
+  const [editContactCode, setEditContactCode] = createSignal('');
   const [selectedGroupContactCodes, setSelectedGroupContactCodes] = createSignal<string[]>([]);
 
   // Mobile chat pane toggle: false = show chat list, true = show open conversation
@@ -367,6 +371,19 @@ export function ChatWorkspace() {
     }
   };
 
+  const handleSaveEditedContact = async (e: SubmitEvent, origCode: string) => {
+    e.preventDefault();
+    try {
+      await updateContactAction(origCode, {
+        displayName: editContactName(),
+        friendCode: editContactCode(),
+      });
+      setEditingContactCode(null);
+    } catch (err) {
+      showToast('error', err instanceof Error ? err.message : String(err));
+    }
+  };
+
   const handleConfirmBlockToggle = async (friendCode: string, displayName: string) => {
     const blocked = isCodeBlocked(friendCode);
     if (
@@ -610,127 +627,187 @@ export function ChatWorkspace() {
                 <For each={contacts()}>
                   {(contact) => {
                     const blocked = () => isCodeBlocked(contact.friendCode);
+                    const isEditing = () =>
+                      editingContactCode() !== null &&
+                      normalizeCode(editingContactCode()!) ===
+                        normalizeCode(contact.friendCode);
                     return (
                       <div class="contact-card">
-                        <div class="contact-card-top">
-                          <div
-                            class="avatar avatar-sm"
-                            style={{ 'background-color': contact.avatarColor }}
-                          >
-                            <Show
-                              when={contact.avatarDataUrl}
-                              fallback={contact.displayName.slice(0, 2).toUpperCase()}
+                        <Show
+                          when={!isEditing()}
+                          fallback={
+                            <form
+                              class="form-stack"
+                              onSubmit={(e) =>
+                                void handleSaveEditedContact(e, contact.friendCode)
+                              }
                             >
-                              {(src) => (
-                                <img
-                                  class="avatar-img"
-                                  src={src()}
-                                  alt={contact.displayName}
-                                />
-                              )}
-                            </Show>
-                          </div>
-                          <div class="thread-item-body">
-                            <div class="thread-item-top">
-                              <span class="thread-name">
-                                {contact.displayName}
-                                <Show when={contact.muted}>
-                                  <span class="muted-xs" title="Muted"> 🔇</span>
-                                </Show>
-                              </span>
-                              <Show when={blocked()}>
-                                <span class="status-pill danger">Blocked</span>
+                              <input
+                                type="text"
+                                placeholder="Contact name"
+                                value={editContactName()}
+                                onInput={(e) => setEditContactName(e.currentTarget.value)}
+                                required
+                              />
+                              <input
+                                type="text"
+                                placeholder="Friend code"
+                                value={editContactCode()}
+                                onInput={(e) => setEditContactCode(e.currentTarget.value)}
+                                required
+                              />
+                              <div class="row-actions">
+                                <button type="submit" class="btn btn-primary btn-xs">
+                                  Save
+                                </button>
+                                <button
+                                  type="button"
+                                  class="btn btn-ghost btn-xs"
+                                  onClick={() => setEditingContactCode(null)}
+                                >
+                                  Cancel
+                                </button>
+                              </div>
+                            </form>
+                          }
+                        >
+                          <div class="contact-card-top">
+                            <div
+                              class="avatar avatar-sm"
+                              style={{ 'background-color': contact.avatarColor }}
+                            >
+                              <Show
+                                when={contact.avatarDataUrl}
+                                fallback={contact.displayName.slice(0, 2).toUpperCase()}
+                              >
+                                {(src) => (
+                                  <img
+                                    class="avatar-img"
+                                    src={src()}
+                                    alt={contact.displayName}
+                                  />
+                                )}
                               </Show>
                             </div>
+                            <div class="thread-item-body">
+                              <div class="thread-item-top">
+                                <span class="thread-name">
+                                  {contact.displayName}
+                                  <Show when={contact.muted}>
+                                    <span class="muted-xs" title="Muted"> 🔇</span>
+                                  </Show>
+                                </span>
+                                <Show when={blocked()}>
+                                  <span class="status-pill danger">Blocked</span>
+                                </Show>
+                              </div>
+                              <button
+                                type="button"
+                                class="code-chip"
+                                title="Copy friend code"
+                                onClick={() =>
+                                  void copyPeerCode(
+                                    contact.friendCode,
+                                    contact.displayName
+                                  )
+                                }
+                              >
+                                #{contact.friendCode}
+                              </button>
+                            </div>
+                          </div>
+                          <div class="contact-actions">
                             <button
                               type="button"
-                              class="code-chip"
-                              title="Copy friend code"
+                              class="btn btn-secondary btn-xs"
+                              onClick={() => {
+                                setListView('chats');
+                                setMobileShowMessages(true);
+                                void openOrCreateDirectChatAction({
+                                  friendCode: contact.friendCode,
+                                  name: contact.displayName,
+                                  handle: contact.handle,
+                                  avatarColor: contact.avatarColor,
+                                  avatarDataUrl: contact.avatarDataUrl,
+                                });
+                              }}
+                            >
+                              Chat
+                            </button>
+                            <button
+                              type="button"
+                              class="btn btn-ghost btn-xs"
+                              onClick={() => {
+                                setEditingContactCode(contact.friendCode);
+                                setEditContactName(contact.displayName);
+                                setEditContactCode(contact.friendCode);
+                              }}
+                            >
+                              Edit
+                            </button>
+                            <button
+                              type="button"
+                              class="btn btn-ghost btn-xs"
                               onClick={() =>
-                                void copyPeerCode(contact.friendCode, contact.displayName)
+                                void copyPeerCode(
+                                  contact.friendCode,
+                                  contact.displayName
+                                )
                               }
                             >
-                              #{contact.friendCode}
+                              Copy
+                            </button>
+                            <button
+                              type="button"
+                              class="btn btn-ghost btn-xs"
+                              disabled={blocked() || voiceCallState().status !== 'idle'}
+                              onClick={() =>
+                                void startVoiceCallAction(
+                                  contact.friendCode,
+                                  contact.displayName
+                                )
+                              }
+                            >
+                              Call
+                            </button>
+                            <button
+                              type="button"
+                              class="btn btn-ghost btn-xs"
+                              onClick={() =>
+                                void toggleMuteContactAction(contact.friendCode)
+                              }
+                            >
+                              {contact.muted ? 'Unmute' : 'Mute'}
+                            </button>
+                            <button
+                              type="button"
+                              class="btn btn-ghost btn-xs"
+                              onClick={() =>
+                                void handleConfirmBlockToggle(
+                                  contact.friendCode,
+                                  contact.displayName
+                                )
+                              }
+                            >
+                              {blocked() ? 'Unblock' : 'Block'}
+                            </button>
+                            <button
+                              type="button"
+                              class="btn btn-ghost btn-xs text-danger"
+                              onClick={() => {
+                                if (
+                                  window.confirm(
+                                    `Remove ${contact.displayName} from your contacts?`
+                                  )
+                                ) {
+                                  void removeContactAction(contact.friendCode);
+                                }
+                              }}
+                            >
+                              Remove
                             </button>
                           </div>
-                        </div>
-                        <div class="contact-actions">
-                          <button
-                            type="button"
-                            class="btn btn-secondary btn-xs"
-                            onClick={() => {
-                              setListView('chats');
-                              setMobileShowMessages(true);
-                              void openOrCreateDirectChatAction({
-                                friendCode: contact.friendCode,
-                                name: contact.displayName,
-                                handle: contact.handle,
-                                avatarColor: contact.avatarColor,
-                                avatarDataUrl: contact.avatarDataUrl,
-                              });
-                            }}
-                          >
-                            Chat
-                          </button>
-                          <button
-                            type="button"
-                            class="btn btn-ghost btn-xs"
-                            onClick={() =>
-                              void copyPeerCode(contact.friendCode, contact.displayName)
-                            }
-                          >
-                            Copy
-                          </button>
-                          <button
-                            type="button"
-                            class="btn btn-ghost btn-xs"
-                            disabled={blocked() || voiceCallState().status !== 'idle'}
-                            onClick={() =>
-                              void startVoiceCallAction(
-                                contact.friendCode,
-                                contact.displayName
-                              )
-                            }
-                          >
-                            Call
-                          </button>
-                          <button
-                            type="button"
-                            class="btn btn-ghost btn-xs"
-                            onClick={() =>
-                              void toggleMuteContactAction(contact.friendCode)
-                            }
-                          >
-                            {contact.muted ? 'Unmute' : 'Mute'}
-                          </button>
-                          <button
-                            type="button"
-                            class="btn btn-ghost btn-xs"
-                            onClick={() =>
-                              void handleConfirmBlockToggle(
-                                contact.friendCode,
-                                contact.displayName
-                              )
-                            }
-                          >
-                            {blocked() ? 'Unblock' : 'Block'}
-                          </button>
-                          <button
-                            type="button"
-                            class="btn btn-ghost btn-xs text-danger"
-                            onClick={() => {
-                              if (
-                                window.confirm(
-                                  `Remove ${contact.displayName} from your contacts?`
-                                )
-                              ) {
-                                void removeContactAction(contact.friendCode);
-                              }
-                            }}
-                          >
-                            Remove
-                          </button>
-                        </div>
+                        </Show>
                       </div>
                     );
                   }}

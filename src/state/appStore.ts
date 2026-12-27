@@ -388,6 +388,78 @@ export async function removeContactAction(friendCode: string) {
   showToast('info', `Removed ${target.displayName} from contacts`);
 }
 
+export async function updateContactAction(
+  originalFriendCode: string,
+  updates: { displayName: string; friendCode: string }
+) {
+  const session = activeDbSession;
+  const identity = activeIdentity();
+  if (!session || !identity) return;
+
+  const origNorm = normalizeFriendCode(originalFriendCode);
+  const newCode = updates.friendCode.trim().toUpperCase();
+  const newNorm = normalizeFriendCode(newCode);
+  const newName = updates.displayName.trim();
+
+  if (!newName) throw new Error('Contact name is required.');
+  if (newNorm.length < 3) throw new Error('Enter a valid friend code.');
+  if (newNorm === normalizeFriendCode(identity.friendCode)) {
+    throw new Error('You cannot use your own friend code as a contact.');
+  }
+
+  const existingList = identity.contacts ?? [];
+  const target = existingList.find(
+    (c) => normalizeFriendCode(c.friendCode) === origNorm
+  );
+  if (!target) throw new Error('Contact not found.');
+
+  if (
+    newNorm !== origNorm &&
+    existingList.some((c) => normalizeFriendCode(c.friendCode) === newNorm)
+  ) {
+    throw new Error('Another contact already uses that friend code.');
+  }
+
+  const nextContacts = existingList.map((c) =>
+    normalizeFriendCode(c.friendCode) === origNorm
+      ? { ...c, displayName: newName, friendCode: newCode }
+      : c
+  );
+
+  // Also migrate blocked state if the contact's friend code changed
+  const currentBlocked = (identity.blockedCodes ?? []).map(normalizeFriendCode);
+  const nextBlocked =
+    newNorm !== origNorm && currentBlocked.includes(origNorm)
+      ? currentBlocked.map((b) => (b === origNorm ? newNorm : b))
+      : identity.blockedCodes;
+
+  const updatedIdentity: AccountIdentityProfile = {
+    ...identity,
+    contacts: nextContacts,
+    blockedCodes: nextBlocked,
+  };
+  await session.saveIdentity(updatedIdentity);
+  setActiveIdentity(updatedIdentity);
+
+  // Keep matching 1-to-1 chat thread name/code in sync
+  const allChats = await session.listChats();
+  const dm = allChats.find(
+    (c) => !c.isGroup && normalizeFriendCode(c.peerFriendCode) === origNorm
+  );
+  if (dm) {
+    await session.saveChat({
+      ...dm,
+      peerName: newName,
+      peerFriendCode: newCode,
+      peerEncryptionPublicJwk:
+        newNorm !== origNorm ? undefined : dm.peerEncryptionPublicJwk,
+    });
+    setChats(await session.listChats());
+  }
+
+  showToast('success', `Updated contact ${newName}`);
+}
+
 export async function toggleBlockCodeAction(friendCode: string, displayName?: string) {
   const session = activeDbSession;
   const identity = activeIdentity();

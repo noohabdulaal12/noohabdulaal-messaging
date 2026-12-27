@@ -95,6 +95,7 @@ export function ChatWorkspace() {
   const [showAddContactForm, setShowAddContactForm] = createSignal(false);
   const [contactName, setContactName] = createSignal('');
   const [contactCode, setContactCode] = createSignal('');
+  const [selectedGroupContactCodes, setSelectedGroupContactCodes] = createSignal<string[]>([]);
 
   // Mobile chat pane toggle: false = show chat list, true = show open conversation
   const [mobileShowMessages, setMobileShowMessages] = createSignal(false);
@@ -255,22 +256,52 @@ export function ChatWorkspace() {
     }
   };
 
+  const toggleGroupContact = (friendCode: string) => {
+    const norm = normalizeCode(friendCode);
+    setSelectedGroupContactCodes((prev) =>
+      prev.some((c) => normalizeCode(c) === norm)
+        ? prev.filter((c) => normalizeCode(c) !== norm)
+        : [...prev, friendCode]
+    );
+  };
+
+  const availableGroupContacts = () =>
+    contacts().filter((c) => !isCodeBlocked(c.friendCode));
+
   const handleCreateChat = async (e: SubmitEvent) => {
     e.preventDefault();
     try {
       if (newChatMode() === 'join') {
         await joinGroupByInviteCodeAction(newPeerCode());
       } else if (newChatMode() === 'group') {
-        await createGroupChatAction(newPeerName(), newPeerCode());
+        const combinedCodes = [
+          ...selectedGroupContactCodes(),
+          ...newPeerCode()
+            .split(/[\s,;]+/)
+            .map((s) => s.trim())
+            .filter(Boolean),
+        ].join(', ');
+        await createGroupChatAction(newPeerName(), combinedCodes);
       } else {
         await createNewChatThread(newPeerName(), newPeerCode());
       }
       setNewPeerName('');
       setNewPeerCode('');
+      setSelectedGroupContactCodes([]);
       setShowNewChatForm(false);
       setMobileShowMessages(true);
     } catch (err) {
       showToast('error', err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const copyPeerCode = async (code: string, name?: string) => {
+    const label = name ? `${name}'s code (#${code})` : `#${code}`;
+    try {
+      await navigator.clipboard.writeText(code);
+      showToast('success', `Copied ${label}`);
+    } catch {
+      showToast('info', `Friend code: #${code}`);
     }
   };
 
@@ -463,18 +494,50 @@ export function ChatWorkspace() {
                 required
               />
             </Show>
+            <Show when={newChatMode() === 'group' && availableGroupContacts().length > 0}>
+              <div class="contact-picker">
+                <div class="muted-xs">Select contacts ({selectedGroupContactCodes().length} selected)</div>
+                <div class="contact-picker-list">
+                  <For each={availableGroupContacts()}>
+                    {(contact) => {
+                      const checked = () =>
+                        selectedGroupContactCodes().some(
+                          (c) => normalizeCode(c) === normalizeCode(contact.friendCode)
+                        );
+                      return (
+                        <label class="contact-pick-item">
+                          <input
+                            type="checkbox"
+                            checked={checked()}
+                            onChange={() => toggleGroupContact(contact.friendCode)}
+                          />
+                          <span class="contact-pick-name">{contact.displayName}</span>
+                          <span class="muted-xs mono">#{contact.friendCode}</span>
+                        </label>
+                      );
+                    }}
+                  </For>
+                </div>
+              </div>
+            </Show>
             <input
               type="text"
               placeholder={
                 newChatMode() === 'join'
                   ? 'Paste GRP1:... invite code'
                   : newChatMode() === 'group'
-                    ? 'Member codes (comma-separated)'
+                    ? availableGroupContacts().length > 0
+                      ? 'Other member codes (optional, comma-separated)'
+                      : 'Member codes (comma-separated)'
                     : 'Friend code (e.g. K7M4-P9X2-B6TQ)'
               }
               value={newPeerCode()}
               onInput={(e) => setNewPeerCode(e.currentTarget.value)}
-              required={newChatMode() !== 'direct'}
+              required={
+                newChatMode() === 'join' ||
+                newChatMode() === 'direct' ||
+                (newChatMode() === 'group' && selectedGroupContactCodes().length === 0)
+              }
             />
             <button type="submit" class="btn btn-primary btn-sm">
               {newChatMode() === 'join'
@@ -562,7 +625,16 @@ export function ChatWorkspace() {
                                 <span class="status-pill danger">Blocked</span>
                               </Show>
                             </div>
-                            <div class="thread-preview mono">#{contact.friendCode}</div>
+                            <button
+                              type="button"
+                              class="code-chip"
+                              title="Copy friend code"
+                              onClick={() =>
+                                void copyPeerCode(contact.friendCode, contact.displayName)
+                              }
+                            >
+                              #{contact.friendCode}
+                            </button>
                           </div>
                         </div>
                         <div class="contact-actions">
@@ -582,6 +654,15 @@ export function ChatWorkspace() {
                             }}
                           >
                             Chat
+                          </button>
+                          <button
+                            type="button"
+                            class="btn btn-ghost btn-xs"
+                            onClick={() =>
+                              void copyPeerCode(contact.friendCode, contact.displayName)
+                            }
+                          >
+                            Copy
                           </button>
                           <button
                             type="button"
@@ -880,6 +961,15 @@ export function ChatWorkspace() {
                         <span class="muted">{chat().peerBio}</span>
                       </Show>
                       <div class="row-actions" style={{ 'margin-top': '6px' }}>
+                        <button
+                          type="button"
+                          class="btn btn-secondary btn-xs"
+                          onClick={() =>
+                            void copyPeerCode(chat().peerFriendCode, chat().peerName)
+                          }
+                        >
+                          Copy code
+                        </button>
                         <Show when={!isContactSaved(chat().peerFriendCode)}>
                           <button
                             type="button"
@@ -938,7 +1028,16 @@ export function ChatWorkspace() {
                                 {member.name}
                                 {isSelf() ? ' (you)' : ''}
                               </span>
-                              <span class="muted-xs mono">{member.friendCode}</span>
+                              <button
+                                type="button"
+                                class="code-chip"
+                                title="Copy friend code"
+                                onClick={() =>
+                                  void copyPeerCode(member.friendCode, member.name)
+                                }
+                              >
+                                #{member.friendCode}
+                              </button>
                               <Show when={isAdmin()}>
                                 <span class="role-chip">Admin</span>
                               </Show>

@@ -1022,6 +1022,46 @@ textarea {
   background: rgba(239, 68, 68, 0.06);
 }
 
+.contact-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.contact-picker-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 150px;
+  overflow-y: auto;
+  padding: 6px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-input);
+}
+
+.contact-pick-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  cursor: pointer;
+  padding: 3px 4px;
+  border-radius: 6px;
+}
+
+.contact-pick-item:hover {
+  background: var(--bg-surface);
+}
+
+.contact-pick-name {
+  font-weight: 500;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .group-members-list {
   display: flex;
   flex-direction: column;

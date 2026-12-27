@@ -109,9 +109,9 @@ export function App() {
                     type="button"
                     class="code-chip"
                     onClick={() => void copyCode()}
-                    title="Copy friend code"
+                    title="Click to copy your friend code"
                   >
-                    #{identity().friendCode}
+                    #{identity().friendCode} · Copy
                   </button>
                 </div>
               )}

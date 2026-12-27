@@ -3321,24 +3321,24 @@ export async function changeFriendCodeAction(
 
   let notifiedCount = 0;
   if (shareWithContacts) {
-    const peerCodes = new Set<string>();
+    const peerCodes = new Map<string, string>();
     for (const c of updatedIdentity.contacts ?? []) {
       const norm = normalizeFriendCode(c.friendCode);
       if (norm && norm !== oldNorm && norm !== newNorm && !isCodeBlocked(norm)) {
-        peerCodes.add(c.friendCode);
+        peerCodes.set(norm, c.friendCode);
       }
     }
     for (const c of refreshedChats) {
       if (!c.isGroup) {
         const norm = normalizeFriendCode(c.peerFriendCode);
         if (norm && norm !== oldNorm && norm !== newNorm && !isCodeBlocked(norm)) {
-          peerCodes.add(c.peerFriendCode);
+          peerCodes.set(norm, c.peerFriendCode);
         }
       } else if (c.groupMembers) {
         for (const m of c.groupMembers) {
           const norm = normalizeFriendCode(m.friendCode);
           if (norm && norm !== oldNorm && norm !== newNorm && !isCodeBlocked(norm)) {
-            peerCodes.add(m.friendCode);
+            peerCodes.set(norm, m.friendCode);
           }
         }
       }
@@ -3351,7 +3351,7 @@ export async function changeFriendCodeAction(
         now,
         updatedIdentity.signingPrivateJwk
       );
-      for (const peerCode of peerCodes) {
+      for (const peerCode of peerCodes.values()) {
         liveMessenger.send({
           type: 'code-change',
           messageId: `code_${bytesToHex(randomBytes(6))}`,

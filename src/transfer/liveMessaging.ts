@@ -931,7 +931,8 @@ export class LiveMessenger {
       pkt.type === 'group-message' ||
       pkt.type === 'group-update' ||
       pkt.type === 'message-delete' ||
-      pkt.type === 'profile-update';
+      pkt.type === 'profile-update' ||
+      pkt.type === 'code-change';
 
     if (
       !isSupportedType ||
@@ -943,7 +944,8 @@ export class LiveMessenger {
         pkt.type !== 'group-invite' &&
         pkt.type !== 'group-update' &&
         pkt.type !== 'message-delete' &&
-        pkt.type !== 'profile-update') ||
+        pkt.type !== 'profile-update' &&
+        pkt.type !== 'code-change') ||
       typeof pkt.timestamp !== 'number' ||
       typeof pkt.signature !== 'string' ||
       !pkt.fromSigningPublicJwk

@@ -333,7 +333,16 @@ textarea {
 .topbar-identity {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.topbar-identity strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 150px;
 }
 
 .relay-dot {
@@ -1533,6 +1542,7 @@ textarea {
   display: flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
 }
 
 .btn-menu,
@@ -1588,6 +1598,26 @@ textarea {
     padding: 8px 12px;
     gap: 8px;
     flex-wrap: wrap;
+  }
+
+  .topbar-left {
+    width: 100%;
+  }
+
+  .topbar-identity {
+    flex: 1;
+    row-gap: 4px;
+    column-gap: 6px;
+  }
+
+  .topbar-identity strong {
+    max-width: 110px;
+  }
+
+  .topbar-identity .code-chip {
+    font-size: 11px;
+    padding: 2px 6px;
+    flex-shrink: 0;
   }
 
   .topbar-right {

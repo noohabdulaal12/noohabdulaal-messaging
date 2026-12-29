@@ -1373,13 +1373,13 @@ export function ChatWorkspace() {
                                           <Show
                                             when={att().dataBase64}
                                             fallback={
-                                              <Show when={att().savedToDisk}>
-                                                <span class="muted-xs">
-                                                  {msg.sender === 'self'
+                                              <span class="muted-xs">
+                                                {att().savedToDisk
+                                                  ? msg.sender === 'self'
                                                     ? 'Sent'
-                                                    : 'Saved to downloads'}
-                                                </span>
-                                              </Show>
+                                                    : 'Saved to downloads'
+                                                  : 'Stored on other device'}
+                                              </span>
                                             }
                                           >
                                             <button

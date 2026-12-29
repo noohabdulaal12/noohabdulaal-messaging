@@ -1897,21 +1897,67 @@ function mirrorProfileAndContactsToOwnDevices(identity: AccountIdentityProfile) 
   });
 }
 
+async function prepareMessageForLiveSync(
+  identity: AccountIdentityProfile,
+  m: ChatMessage
+): Promise<ChatMessage> {
+  if (!m.attachment?.dataBase64 || m.attachment.dataBase64.length <= 12_000) {
+    return m;
+  }
+  try {
+    const rawBytes = base64ToBytes(m.attachment.dataBase64);
+    const enc = await encryptFileBytes(rawBytes);
+    const dropId = `sync_${bytesToHex(randomBytes(8))}`;
+    const ts = Date.now();
+    const authSig = await signBlobUpload(dropId, ts, identity.signingPrivateJwk);
+    const putRes = await fetch(getBlobEndpointUrl(dropId), {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'X-Auth-Code': identity.friendCode,
+        'X-Auth-Timestamp': String(ts),
+        'X-Auth-Signature': authSig,
+      },
+      body: toArrayBuffer(enc.ciphertext),
+    });
+    if (putRes.ok) {
+      return {
+        ...m,
+        attachment: {
+          ...m.attachment,
+          dataBase64: undefined,
+          dropId,
+          keyBase64: enc.keyBase64,
+          ivBase64: enc.ivBase64,
+          sha256: enc.sha256,
+        },
+      };
+    }
+  } catch {
+    // Fall back to metadata-only sync if offline or blob exceeds limit
+  }
+  return slimMessageForSync(m);
+}
+
 function mirrorMessageToOwnDevices(
   identity: AccountIdentityProfile,
   chat: ChatThread,
   msg: ChatMessage
 ) {
-  void deriveSelfSyncKey(identity).then(async (selfKey) => {
+  void (async () => {
+    const [selfKey, preparedMsg] = await Promise.all([
+      deriveSelfSyncKey(identity),
+      prepareMessageForLiveSync(identity, msg),
+    ]);
     const encryptedPayload = await encryptJsonWithVaultKey(
       {
         chats: [slimChatForSync(chat)],
-        messages: [slimMessageForSync(msg)],
+        messages: [preparedMsg],
       },
       selfKey
     );
     liveMessenger.sendSelfSync('sync-message', encryptedPayload);
-  });
+  })();
 }
 
 async function handleIncomingSelfSync(env: SelfSyncEnvelope) {
@@ -1955,11 +2001,24 @@ async function handleIncomingSelfSync(env: SelfSyncEnvelope) {
       liveMessenger.sendSelfSync('sync-snapshot', metaPayload);
     }
 
-    // Packets 2..N: Messages in small batches of 15 so large histories never exceed 64 KB
+    // Packets 2..N: Messages in small batches of 15 so large histories never exceed 64 KB.
+    // For the 5 most recent media attachments, upload a temporary encrypted sync drop so images/voice notes render on the other device too.
+    const mediaIndices = new Set<number>();
+    for (let i = allMessages.length - 1; i >= 0 && mediaIndices.size < 5; i--) {
+      if (allMessages[i].attachment?.dataBase64 && allMessages[i].attachment!.dataBase64!.length > 12_000) {
+        mediaIndices.add(i);
+      }
+    }
     const BATCH_SIZE = 15;
-    const slimMessages = allMessages.map(slimMessageForSync);
-    for (let i = 0; i < slimMessages.length; i += BATCH_SIZE) {
-      const batchMsgs = slimMessages.slice(i, i + BATCH_SIZE);
+    const preparedMessages = await Promise.all(
+      allMessages.map((m, idx) =>
+        mediaIndices.has(idx)
+          ? prepareMessageForLiveSync(identity, m)
+          : Promise.resolve(slimMessageForSync(m))
+      )
+    );
+    for (let i = 0; i < preparedMessages.length; i += BATCH_SIZE) {
+      const batchMsgs = preparedMessages.slice(i, i + BATCH_SIZE);
       const msgPayload = await encryptJsonWithVaultKey(
         { messages: batchMsgs },
         selfKey
@@ -2153,10 +2212,42 @@ async function handleIncomingSelfSync(env: SelfSyncEnvelope) {
       if (tombstones.has(m.id) || existingMsgIds.has(m.id)) continue;
       const mappedChatId = chatIdRemap.get(m.chatId) ?? m.chatId;
       const parentChat = existingChatMap.get(mappedChatId);
-      const normalizedMsg =
+      let hydratedMsg: ChatMessage =
         mappedChatId !== m.chatId ? { ...m, chatId: mappedChatId } : m;
-      await session.saveMessage(normalizedMsg, parentChat);
-      existingMsgIds.add(m.id);
+
+      // If this synced message carries an encrypted media drop from our other device, fetch, decrypt & delete it
+      const att = hydratedMsg.attachment;
+      if (att && !att.dataBase64 && att.dropId && att.keyBase64 && att.ivBase64) {
+        try {
+          const dropUrl = getBlobEndpointUrl(att.dropId);
+          const res = await fetch(dropUrl);
+          if (res.ok) {
+            const ciphertext = new Uint8Array(await res.arrayBuffer());
+            const plainBytes = await decryptFileBytes(
+              ciphertext,
+              att.keyBase64,
+              att.ivBase64,
+              att.sha256
+            );
+            hydratedMsg = {
+              ...hydratedMsg,
+              attachment: {
+                ...att,
+                dataBase64: bytesToBase64(plainBytes),
+                dropId: undefined,
+                keyBase64: undefined,
+                ivBase64: undefined,
+              },
+            };
+            void fetch(dropUrl, { method: 'DELETE' }).catch(() => {});
+          }
+        } catch {
+          // Keep metadata-only attachment if drop expired or failed
+        }
+      }
+
+      await session.saveMessage(hydratedMsg, parentChat);
+      existingMsgIds.add(hydratedMsg.id);
       changed = true;
     }
 

@@ -174,23 +174,31 @@ export default {
 
     // --- Ephemeral Cloudflare Realtime TURN Credentials (/turn-credentials) ---
     if (url.pathname === '/turn-credentials' && request.method === 'GET') {
-      if (env.TURN_KEY_ID && env.TURN_KEY_API_TOKEN) {
+      const keyId = env.TURN_KEY_ID?.trim();
+      const apiToken = env.TURN_KEY_API_TOKEN?.trim();
+      if (keyId && apiToken) {
         try {
           const cfRes = await fetch(
-            `https://rtc.live.cloudflare.com/v1/turn/keys/${encodeURIComponent(env.TURN_KEY_ID)}/credentials/generate-ice-servers`,
+            `https://rtc.live.cloudflare.com/v1/turn/keys/${encodeURIComponent(keyId)}/credentials/generate-ice-servers`,
             {
               method: 'POST',
               headers: {
-                Authorization: `Bearer ${env.TURN_KEY_API_TOKEN}`,
+                Authorization: `Bearer ${apiToken}`,
                 'Content-Type': 'application/json',
               },
               body: JSON.stringify({ ttl: 3600 }),
+              signal: AbortSignal.timeout(3500),
             }
           );
           if (cfRes.ok) {
             const data = (await cfRes.json()) as { iceServers?: unknown };
-            if (Array.isArray(data.iceServers)) {
-              return new Response(JSON.stringify({ iceServers: data.iceServers }), {
+            const servers = Array.isArray(data.iceServers)
+              ? data.iceServers
+              : data.iceServers && typeof data.iceServers === 'object'
+                ? [data.iceServers]
+                : null;
+            if (servers && servers.length > 0) {
+              return new Response(JSON.stringify({ iceServers: servers }), {
                 headers: { 'Content-Type': 'application/json', ...CORS_HEADERS },
               });
             }

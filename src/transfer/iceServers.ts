@@ -22,18 +22,30 @@ export async function getIceServers(usePublicNetwork = true): Promise<RTCIceServ
     return cachedServers;
   }
 
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = setTimeout(() => controller?.abort(), 3000);
+
   try {
-    const res = await fetch(getTurnCredentialsUrl());
+    const res = await fetch(getTurnCredentialsUrl(), {
+      signal: controller?.signal,
+    });
     if (res.ok) {
-      const data = (await res.json()) as { iceServers?: RTCIceServer[] };
-      if (Array.isArray(data.iceServers) && data.iceServers.length > 0) {
-        cachedServers = data.iceServers;
+      const data = (await res.json()) as { iceServers?: RTCIceServer | RTCIceServer[] };
+      const list = Array.isArray(data.iceServers)
+        ? data.iceServers
+        : data.iceServers && typeof data.iceServers === 'object'
+          ? [data.iceServers]
+          : null;
+      if (list && list.length > 0) {
+        cachedServers = list;
         cachedAt = Date.now();
         return cachedServers;
       }
     }
   } catch {
     // Fall back to STUN
+  } finally {
+    clearTimeout(timer);
   }
 
   return FALLBACK_STUN;

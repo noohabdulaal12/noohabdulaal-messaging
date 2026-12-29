@@ -1,4 +1,4 @@
-import { createSignal, For, onCleanup, Show } from 'solid-js';
+import { createEffect, createSignal, For, onCleanup, Show } from 'solid-js';
 import { base64ToBytes, toArrayBuffer } from '../crypto/encoding';
 import type { ChatAttachment } from '../storage/types';
 import {
@@ -80,6 +80,84 @@ function triggerAttachmentDownload(att: ChatAttachment) {
   a.click();
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function AttachmentImage(props: { attachment: ChatAttachment }) {
+  const [blobUrl, setBlobUrl] = createSignal<string | null>(null);
+  const [failed, setFailed] = createSignal(false);
+
+  createEffect(() => {
+    const att = props.attachment;
+    setFailed(false);
+    if (!att.dataBase64) {
+      setBlobUrl(null);
+      return;
+    }
+    const bytes = base64ToBytes(att.dataBase64);
+    const blob = new Blob([toArrayBuffer(bytes)], {
+      type: att.mimeType || 'image/jpeg',
+    });
+    const url = URL.createObjectURL(blob);
+    setBlobUrl(url);
+    onCleanup(() => URL.revokeObjectURL(url));
+  });
+
+  return (
+    <Show
+      when={!failed() && blobUrl()}
+      fallback={
+        <div class="file-card">
+          <div class="file-card-info">
+            <span class="file-card-name">{props.attachment.fileName}</span>
+            <span class="file-card-size">{formatFileSize(props.attachment.sizeBytes)}</span>
+          </div>
+          <button
+            type="button"
+            class="btn btn-secondary btn-xs"
+            onClick={() => triggerAttachmentDownload(props.attachment)}
+          >
+            Download
+          </button>
+        </div>
+      }
+    >
+      {(src) => (
+        <img
+          class="attachment-image"
+          src={src()}
+          alt={props.attachment.fileName}
+          onClick={() => triggerAttachmentDownload(props.attachment)}
+          onError={() => setFailed(true)}
+          title="Click to download"
+        />
+      )}
+    </Show>
+  );
+}
+
+function AttachmentAudio(props: { attachment: ChatAttachment }) {
+  const [blobUrl, setBlobUrl] = createSignal<string | null>(null);
+
+  createEffect(() => {
+    const att = props.attachment;
+    if (!att.dataBase64) {
+      setBlobUrl(null);
+      return;
+    }
+    const bytes = base64ToBytes(att.dataBase64);
+    const blob = new Blob([toArrayBuffer(bytes)], {
+      type: att.mimeType || 'audio/webm',
+    });
+    const url = URL.createObjectURL(blob);
+    setBlobUrl(url);
+    onCleanup(() => URL.revokeObjectURL(url));
+  });
+
+  return (
+    <Show when={blobUrl()}>
+      {(src) => <audio class="voice-player" controls src={src()} />}
+    </Show>
+  );
 }
 
 export function ChatWorkspace() {
@@ -1395,21 +1473,11 @@ export function ChatWorkspace() {
                                         </div>
                                       }
                                     >
-                                      <audio
-                                        class="voice-player"
-                                        controls
-                                        src={`data:${att().mimeType};base64,${att().dataBase64}`}
-                                      />
+                                      <AttachmentAudio attachment={att()} />
                                     </Show>
                                   }
                                 >
-                                  <img
-                                    class="attachment-image"
-                                    src={`data:${att().mimeType};base64,${att().dataBase64}`}
-                                    alt={att().fileName}
-                                    onClick={() => triggerAttachmentDownload(att())}
-                                    title="Click to download"
-                                  />
+                                  <AttachmentImage attachment={att()} />
                                 </Show>
                               </div>
                             )}

@@ -3006,7 +3006,18 @@ export async function sendFileAttachmentAction(file: File) {
 
   const now = Date.now();
   const messageId = `msg_${bytesToHex(randomBytes(6))}`;
-  const mimeType = file.type || 'application/octet-stream';
+  const inferMimeFromName = (name: string): string => {
+    const ext = name.split('.').pop()?.toLowerCase() ?? '';
+    if (ext === 'jpg' || ext === 'jpeg') return 'image/jpeg';
+    if (ext === 'png') return 'image/png';
+    if (ext === 'webp') return 'image/webp';
+    if (ext === 'gif') return 'image/gif';
+    if (ext === 'heic' || ext === 'heif') return 'image/heic';
+    if (ext === 'm4a' || ext === 'mp4') return 'audio/mp4';
+    if (ext === 'webm') return 'audio/webm';
+    return 'application/octet-stream';
+  };
+  const mimeType = file.type || inferMimeFromName(file.name);
 
   // Limitless constant-memory streaming path for large online 1-to-1 files (> 15 MB)
   if (isLargeFile && lookup?.online) {

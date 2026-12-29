@@ -204,9 +204,15 @@ export async function streamLargeFileOverWebRtc(options: {
   const pendingIce: RTCIceCandidateInit[] = [];
   let remoteDescSet = false;
   let closed = false;
+  let joinRetries = 0;
+  let joinRetryTimer: ReturnType<typeof setTimeout> | null = null;
 
   const cleanup = () => {
     closed = true;
+    if (joinRetryTimer) {
+      clearTimeout(joinRetryTimer);
+      joinRetryTimer = null;
+    }
     signaling.disconnect();
     try {
       pc.close();
@@ -226,7 +232,6 @@ export async function streamLargeFileOverWebRtc(options: {
   };
 
   await signaling.connect();
-  signaling.joinRoom(code);
 
   await new Promise<void>((resolve, reject) => {
     let acked = false;
@@ -235,7 +240,7 @@ export async function streamLargeFileOverWebRtc(options: {
         cleanup();
         reject(new Error('P2P connection timed out.'));
       }
-    }, 15_000);
+    }, 25_000);
 
     dc.onopen = async () => {
       clearTimeout(handshakeTimer);
@@ -304,7 +309,21 @@ export async function streamLargeFileOverWebRtc(options: {
     signaling.onEvent(async (event) => {
       if (closed) return;
       try {
-        if (event.type === 'error') throw new Error(event.message);
+        if (event.type === 'error') {
+          if (
+            event.message.toLowerCase().includes('no receiving device found') &&
+            joinRetries < 8
+          ) {
+            joinRetries++;
+            joinRetryTimer = setTimeout(() => {
+              if (!closed && signaling.isConnected()) {
+                signaling.joinRoom(code);
+              }
+            }, 700);
+            return;
+          }
+          throw new Error(event.message);
+        }
         if (event.type === 'room-joined') {
           const offer = await pc.createOffer();
           await pc.setLocalDescription(offer);
@@ -329,6 +348,9 @@ export async function streamLargeFileOverWebRtc(options: {
         reject(err);
       }
     });
+
+    // Join room only after signaling event handler is attached
+    signaling.joinRoom(code);
   });
 }
 

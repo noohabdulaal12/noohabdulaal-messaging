@@ -1,5 +1,6 @@
 import { createEffect, createSignal, For, onCleanup, Show } from 'solid-js';
 import { base64ToBytes, toArrayBuffer } from '../crypto/encoding';
+import { readAccountOpfsFile } from '../storage/opfsMedia';
 import type { ChatAttachment } from '../storage/types';
 import {
   activeIdentity,
@@ -58,20 +59,57 @@ function normalizeCode(raw: string): string {
   return raw.replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
 }
 
+function hasLocalAttachmentData(att: ChatAttachment): boolean {
+  return Boolean(att.dataBase64 || att.opfsFileName);
+}
+
 function isImageAttachment(att: ChatAttachment): boolean {
-  return Boolean(att.dataBase64 && att.mimeType.startsWith('image/'));
+  return hasLocalAttachmentData(att) && att.mimeType.startsWith('image/');
+}
+
+function isVideoAttachment(att: ChatAttachment): boolean {
+  return (
+    hasLocalAttachmentData(att) &&
+    (att.mimeType.startsWith('video/') ||
+      /\.(mp4|mov|webm|m4v|ogv)$/i.test(att.fileName))
+  );
 }
 
 function isAudioAttachment(att: ChatAttachment): boolean {
-  return Boolean(att.dataBase64 && att.mimeType.startsWith('audio/'));
+  return hasLocalAttachmentData(att) && att.mimeType.startsWith('audio/');
 }
 
-function triggerAttachmentDownload(att: ChatAttachment) {
-  if (!att.dataBase64) return;
-  const bytes = base64ToBytes(att.dataBase64);
-  const blob = new Blob([toArrayBuffer(bytes)], {
-    type: att.mimeType || 'application/octet-stream',
-  });
+function isPdfAttachment(att: ChatAttachment): boolean {
+  return (
+    hasLocalAttachmentData(att) &&
+    (att.mimeType === 'application/pdf' || /\.pdf$/i.test(att.fileName))
+  );
+}
+
+async function resolveAttachmentBlob(
+  att: ChatAttachment,
+  accountId?: string
+): Promise<Blob | null> {
+  if (att.dataBase64) {
+    const bytes = base64ToBytes(att.dataBase64);
+    return new Blob([toArrayBuffer(bytes)], {
+      type: att.mimeType || 'application/octet-stream',
+    });
+  }
+  if (att.opfsFileName && accountId) {
+    const file = await readAccountOpfsFile(accountId, att.opfsFileName);
+    if (file) {
+      return att.mimeType && file.type !== att.mimeType
+        ? new Blob([file], { type: att.mimeType })
+        : file;
+    }
+  }
+  return null;
+}
+
+async function triggerAttachmentDownload(att: ChatAttachment, accountId?: string) {
+  const blob = await resolveAttachmentBlob(att, accountId);
+  if (!blob) return;
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
@@ -79,27 +117,41 @@ function triggerAttachmentDownload(att: ChatAttachment) {
   document.body.appendChild(a);
   a.click();
   a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
 }
 
-function AttachmentImage(props: { attachment: ChatAttachment }) {
+async function openAttachmentInBrowser(att: ChatAttachment, accountId?: string) {
+  const blob = await resolveAttachmentBlob(att, accountId);
+  if (!blob) return;
+  const url = URL.createObjectURL(blob);
+  window.open(url, '_blank', 'noopener,noreferrer');
+  setTimeout(() => URL.revokeObjectURL(url), 60_000);
+}
+
+function AttachmentImage(props: { attachment: ChatAttachment; accountId?: string }) {
   const [blobUrl, setBlobUrl] = createSignal<string | null>(null);
   const [failed, setFailed] = createSignal(false);
 
   createEffect(() => {
     const att = props.attachment;
+    const acctId = props.accountId;
     setFailed(false);
-    if (!att.dataBase64) {
-      setBlobUrl(null);
-      return;
-    }
-    const bytes = base64ToBytes(att.dataBase64);
-    const blob = new Blob([toArrayBuffer(bytes)], {
-      type: att.mimeType || 'image/jpeg',
+    let cancelled = false;
+    let activeUrl: string | null = null;
+
+    void resolveAttachmentBlob(att, acctId).then((blob) => {
+      if (cancelled || !blob) {
+        if (!cancelled) setBlobUrl(null);
+        return;
+      }
+      activeUrl = URL.createObjectURL(blob);
+      setBlobUrl(activeUrl);
     });
-    const url = URL.createObjectURL(blob);
-    setBlobUrl(url);
-    onCleanup(() => URL.revokeObjectURL(url));
+
+    onCleanup(() => {
+      cancelled = true;
+      if (activeUrl) URL.revokeObjectURL(activeUrl);
+    });
   });
 
   return (
@@ -114,7 +166,7 @@ function AttachmentImage(props: { attachment: ChatAttachment }) {
           <button
             type="button"
             class="btn btn-secondary btn-xs"
-            onClick={() => triggerAttachmentDownload(props.attachment)}
+            onClick={() => void triggerAttachmentDownload(props.attachment, props.accountId)}
           >
             Download
           </button>
@@ -126,7 +178,7 @@ function AttachmentImage(props: { attachment: ChatAttachment }) {
           class="attachment-image"
           src={src()}
           alt={props.attachment.fileName}
-          onClick={() => triggerAttachmentDownload(props.attachment)}
+          onClick={() => void triggerAttachmentDownload(props.attachment, props.accountId)}
           onError={() => setFailed(true)}
           title="Click to download"
         />
@@ -135,22 +187,101 @@ function AttachmentImage(props: { attachment: ChatAttachment }) {
   );
 }
 
-function AttachmentAudio(props: { attachment: ChatAttachment }) {
+function AttachmentVideo(props: { attachment: ChatAttachment; accountId?: string }) {
+  const [blobUrl, setBlobUrl] = createSignal<string | null>(null);
+  const [failed, setFailed] = createSignal(false);
+
+  createEffect(() => {
+    const att = props.attachment;
+    const acctId = props.accountId;
+    setFailed(false);
+    let cancelled = false;
+    let activeUrl: string | null = null;
+
+    void resolveAttachmentBlob(att, acctId).then((blob) => {
+      if (cancelled || !blob) {
+        if (!cancelled) setBlobUrl(null);
+        return;
+      }
+      activeUrl = URL.createObjectURL(blob);
+      setBlobUrl(activeUrl);
+    });
+
+    onCleanup(() => {
+      cancelled = true;
+      if (activeUrl) URL.revokeObjectURL(activeUrl);
+    });
+  });
+
+  return (
+    <Show
+      when={!failed() && blobUrl()}
+      fallback={
+        <div class="file-card">
+          <div class="file-card-info">
+            <span class="file-card-name">{props.attachment.fileName}</span>
+            <span class="file-card-size">{formatFileSize(props.attachment.sizeBytes)}</span>
+          </div>
+          <button
+            type="button"
+            class="btn btn-secondary btn-xs"
+            onClick={() => void triggerAttachmentDownload(props.attachment, props.accountId)}
+          >
+            Download
+          </button>
+        </div>
+      }
+    >
+      {(src) => (
+        <div class="video-attachment-wrap">
+          <video
+            class="attachment-video"
+            controls
+            playsinline
+            preload="metadata"
+            src={src()}
+            onError={() => setFailed(true)}
+          />
+          <div class="video-attachment-bar">
+            <span class="muted-xs">
+              {props.attachment.fileName} ({formatFileSize(props.attachment.sizeBytes)})
+            </span>
+            <button
+              type="button"
+              class="btn btn-ghost btn-xs"
+              onClick={() => void triggerAttachmentDownload(props.attachment, props.accountId)}
+            >
+              Download
+            </button>
+          </div>
+        </div>
+      )}
+    </Show>
+  );
+}
+
+function AttachmentAudio(props: { attachment: ChatAttachment; accountId?: string }) {
   const [blobUrl, setBlobUrl] = createSignal<string | null>(null);
 
   createEffect(() => {
     const att = props.attachment;
-    if (!att.dataBase64) {
-      setBlobUrl(null);
-      return;
-    }
-    const bytes = base64ToBytes(att.dataBase64);
-    const blob = new Blob([toArrayBuffer(bytes)], {
-      type: att.mimeType || 'audio/webm',
+    const acctId = props.accountId;
+    let cancelled = false;
+    let activeUrl: string | null = null;
+
+    void resolveAttachmentBlob(att, acctId).then((blob) => {
+      if (cancelled || !blob) {
+        if (!cancelled) setBlobUrl(null);
+        return;
+      }
+      activeUrl = URL.createObjectURL(blob);
+      setBlobUrl(activeUrl);
     });
-    const url = URL.createObjectURL(blob);
-    setBlobUrl(url);
-    onCleanup(() => URL.revokeObjectURL(url));
+
+    onCleanup(() => {
+      cancelled = true;
+      if (activeUrl) URL.revokeObjectURL(activeUrl);
+    });
   });
 
   return (
@@ -1437,47 +1568,82 @@ export function ChatWorkspace() {
                                   when={isImageAttachment(att())}
                                   fallback={
                                     <Show
-                                      when={isAudioAttachment(att())}
+                                      when={isVideoAttachment(att())}
                                       fallback={
-                                        <div class="file-card">
-                                          <div class="file-card-info">
-                                            <span class="file-card-name">
-                                              {att().fileName}
-                                            </span>
-                                            <span class="file-card-size">
-                                              {formatFileSize(att().sizeBytes)}
-                                            </span>
-                                          </div>
-                                          <Show
-                                            when={att().dataBase64}
-                                            fallback={
-                                              <span class="muted-xs">
-                                                {att().savedToDisk
-                                                  ? msg.sender === 'self'
-                                                    ? 'Sent'
-                                                    : 'Saved to downloads'
-                                                  : 'Stored on other device'}
-                                              </span>
-                                            }
-                                          >
-                                            <button
-                                              type="button"
-                                              class="btn btn-secondary btn-xs"
-                                              onClick={() =>
-                                                triggerAttachmentDownload(att())
-                                              }
-                                            >
-                                              Download
-                                            </button>
-                                          </Show>
-                                        </div>
+                                        <Show
+                                          when={isAudioAttachment(att())}
+                                          fallback={
+                                            <div class="file-card">
+                                              <div class="file-card-info">
+                                                <span class="file-card-name">
+                                                  {att().fileName}
+                                                </span>
+                                                <span class="file-card-size">
+                                                  {formatFileSize(att().sizeBytes)}
+                                                </span>
+                                              </div>
+                                              <Show
+                                                when={hasLocalAttachmentData(att())}
+                                                fallback={
+                                                  <span class="muted-xs">
+                                                    {att().savedToDisk
+                                                      ? msg.sender === 'self'
+                                                        ? 'Sent'
+                                                        : 'Saved to downloads'
+                                                      : 'Stored on other device'}
+                                                  </span>
+                                                }
+                                              >
+                                                <div class="row-actions">
+                                                  <Show when={isPdfAttachment(att())}>
+                                                    <button
+                                                      type="button"
+                                                      class="btn btn-secondary btn-xs"
+                                                      onClick={() =>
+                                                        void openAttachmentInBrowser(
+                                                          att(),
+                                                          activeIdentity()?.accountId
+                                                        )
+                                                      }
+                                                    >
+                                                      View PDF
+                                                    </button>
+                                                  </Show>
+                                                  <button
+                                                    type="button"
+                                                    class="btn btn-secondary btn-xs"
+                                                    onClick={() =>
+                                                      void triggerAttachmentDownload(
+                                                        att(),
+                                                        activeIdentity()?.accountId
+                                                      )
+                                                    }
+                                                  >
+                                                    Download
+                                                  </button>
+                                                </div>
+                                              </Show>
+                                            </div>
+                                          }
+                                        >
+                                          <AttachmentAudio
+                                            attachment={att()}
+                                            accountId={activeIdentity()?.accountId}
+                                          />
+                                        </Show>
                                       }
                                     >
-                                      <AttachmentAudio attachment={att()} />
+                                      <AttachmentVideo
+                                        attachment={att()}
+                                        accountId={activeIdentity()?.accountId}
+                                      />
                                     </Show>
                                   }
                                 >
-                                  <AttachmentImage attachment={att()} />
+                                  <AttachmentImage
+                                    attachment={att()}
+                                    accountId={activeIdentity()?.accountId}
+                                  />
                                 </Show>
                               </div>
                             )}

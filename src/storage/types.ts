@@ -90,7 +90,9 @@ export interface ChatAttachment {
   transport: 'p2p' | 'encrypted-drop';
   /** Decrypted file bytes encoded as base64 in this account's own isolated IndexedDB (≤ 15 MB) */
   dataBase64?: string;
-  /** True when a large direct P2P file (> 15 MB) was saved straight to downloads instead of IndexedDB */
+  /** Filename inside this account's isolated OPFS folder (`app_profile_<accountId>/`) for large files */
+  opfsFileName?: string;
+  /** True when a large direct P2P file (> 15 MB) fell back to direct browser download (no OPFS) */
   savedToDisk?: boolean;
   /** Blind encrypted drop reference (removed after recipient downloads & ACKs) */
   dropId?: string;

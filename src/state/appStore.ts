@@ -75,6 +75,11 @@ import {
   ProfileDbSession,
 } from '../storage/profileDb';
 import {
+  deleteAccountOpfsDirectory,
+  deleteAccountOpfsFile,
+  saveFileToAccountOpfs,
+} from '../storage/opfsMedia';
+import {
   getLastActiveAccountId,
   getRegisteredAccount,
   listRegisteredAccounts,
@@ -1544,6 +1549,9 @@ export async function deleteMessageAction(messageId: string) {
   };
 
   await session.deleteMessage(messageId, updatedChat);
+  if (target.attachment?.opfsFileName) {
+    void deleteAccountOpfsFile(identity.accountId, target.attachment.opfsFileName);
+  }
   recordTombstones(identity.accountId, [messageId]);
   const updatedChats = await session.listChats();
 
@@ -1682,6 +1690,12 @@ export async function deleteChatThreadAction(chatId: string) {
   const identity = activeIdentity();
   if (!session || !identity) return;
 
+  const chatMsgs = await session.listMessagesForChat(chatId);
+  for (const m of chatMsgs) {
+    if (m.attachment?.opfsFileName) {
+      void deleteAccountOpfsFile(identity.accountId, m.attachment.opfsFileName);
+    }
+  }
   await session.deleteChat(chatId);
   const updatedChats = await session.listChats();
   const nextId =
@@ -2283,10 +2297,12 @@ async function handleIncomingFileOffer(offer: IncomingFileOffer) {
 
   // Limitless constant-memory streaming mode for large P2P files (> 15 MB)
   if (meta.mode === 'stream' && meta.ivPrefixBase64 && meta.totalChunks) {
+    const accountId = session.accountId;
     showToast('info', `Receiving streamed P2P file: ${meta.fileName}...`);
     try {
       await receiveLargeFileOverWebRtc({
         roomCode: offer.roomCode,
+        accountId,
         meta: {
           messageId: meta.messageId,
           fileId: meta.fileId,
@@ -2303,8 +2319,8 @@ async function handleIncomingFileOffer(offer: IncomingFileOffer) {
           timestamp: meta.timestamp,
         },
         usePublicStun: useStun,
-        onComplete: () => {
-          showToast('success', `Saved streamed file: ${meta.fileName}`);
+        onComplete: (res) => {
+          showToast('success', `Received file: ${meta.fileName}`);
           void saveIncomingAttachmentMessage({
             messageId: meta.messageId,
             fromFriendCode: meta.fromFriendCode,
@@ -2321,7 +2337,8 @@ async function handleIncomingFileOffer(offer: IncomingFileOffer) {
               sizeBytes: meta.sizeBytes,
               sha256: 'stream-aes-gcm',
               transport: 'p2p',
-              savedToDisk: true,
+              opfsFileName: res.opfsFileName,
+              savedToDisk: res.savedToDisk,
             },
           });
         },
@@ -3013,8 +3030,14 @@ export async function sendFileAttachmentAction(file: File) {
     if (ext === 'webp') return 'image/webp';
     if (ext === 'gif') return 'image/gif';
     if (ext === 'heic' || ext === 'heif') return 'image/heic';
-    if (ext === 'm4a' || ext === 'mp4') return 'audio/mp4';
-    if (ext === 'webm') return 'audio/webm';
+    if (ext === 'mp4') return 'video/mp4';
+    if (ext === 'mov') return 'video/quicktime';
+    if (ext === 'mkv') return 'video/x-matroska';
+    if (ext === 'm4a') return 'audio/mp4';
+    if (ext === 'mp3') return 'audio/mpeg';
+    if (ext === 'wav') return 'audio/wav';
+    if (ext === 'webm') return 'video/webm';
+    if (ext === 'pdf') return 'application/pdf';
     return 'application/octet-stream';
   };
   const mimeType = file.type || inferMimeFromName(file.name);
@@ -3057,6 +3080,13 @@ export async function sendFileAttachmentAction(file: File) {
       usePublicStun: useStun,
     });
 
+    // Also store a local copy in sender's isolated OPFS so sender can play/view/download it too
+    const storedOpfs = await saveFileToAccountOpfs(
+      identity.accountId,
+      `media_${fileId}`,
+      file
+    );
+
     const localMsg: ChatMessage = {
       id: messageId,
       chatId: chat.id,
@@ -3071,7 +3101,8 @@ export async function sendFileAttachmentAction(file: File) {
         sizeBytes: file.size,
         sha256: 'stream-aes-gcm',
         transport: 'p2p',
-        savedToDisk: true,
+        opfsFileName: storedOpfs ?? undefined,
+        savedToDisk: storedOpfs ? false : true,
       },
     };
     const updatedChat: ChatThread = {
@@ -3940,6 +3971,7 @@ export async function deleteAccountPermanentlyAction(accountId: string) {
   }
 
   await deleteIsolatedProfileDatabase(accountId);
+  await deleteAccountOpfsDirectory(accountId);
   await removeRegisteredAccount(accountId);
   const remaining = await refreshRegistryList();
   await refreshStorageEstimate();

@@ -9,6 +9,7 @@ import {
   BUFFERED_LOW_THRESHOLD,
 } from './chunkProtocol';
 import { getIceServers } from './iceServers';
+import { getAccountOpfsDirectory } from '../storage/opfsMedia';
 import {
   normalizePairingCodeInput,
   SignalingClient,
@@ -360,9 +361,10 @@ export async function streamLargeFileOverWebRtc(options: {
  */
 export async function receiveLargeFileOverWebRtc(options: {
   roomCode: string;
+  accountId: string;
   meta: StreamOfferMeta;
   usePublicStun: boolean;
-  onComplete: () => void;
+  onComplete: (result: { opfsFileName?: string; savedToDisk?: boolean }) => void;
   onError: (err: Error) => void;
 }): Promise<void> {
   const signaling = new SignalingClient();
@@ -375,15 +377,16 @@ export async function receiveLargeFileOverWebRtc(options: {
   const key = await importStreamKey(options.meta.keyBase64);
   const ivPrefix = base64ToBytes(options.meta.ivPrefixBase64);
 
-  // Open OPFS temp file writer if available (constant RAM even for multi-GB files)
+  // Store directly inside this account's isolated OPFS directory so the user can
+  // preview videos/PDFs inline or download on demand anytime (zero RAM bloat).
   let opfsDir: FileSystemDirectoryHandle | null = null;
-  let opfsTempName = `recv_${options.meta.fileId}`;
+  const opfsTempName = `media_${options.meta.fileId}`;
   let writable: FileSystemWritableFileStream | null = null;
   const fallbackParts: BlobPart[] = [];
 
   try {
-    if (typeof navigator !== 'undefined' && navigator.storage?.getDirectory) {
-      opfsDir = await navigator.storage.getDirectory();
+    opfsDir = await getAccountOpfsDirectory(options.accountId, true);
+    if (opfsDir) {
       const handle = await opfsDir.getFileHandle(opfsTempName, { create: true });
       writable = await handle.createWritable();
     }
@@ -443,31 +446,25 @@ export async function receiveLargeFileOverWebRtc(options: {
                 throw new Error('Incomplete streamed file received.');
               }
 
-              let downloadBlob: Blob;
+              let storedInOpfs = false;
               if (writable && opfsDir) {
                 await writable.close();
                 writable = null;
-                const handle = await opfsDir.getFileHandle(opfsTempName);
-                downloadBlob = await handle.getFile();
+                storedInOpfs = true;
               } else {
-                downloadBlob = new Blob(fallbackParts, {
+                // Fallback for browsers without OPFS: trigger download immediately
+                const downloadBlob = new Blob(fallbackParts, {
                   type: options.meta.mimeType || 'application/octet-stream',
                 });
+                const url = URL.createObjectURL(downloadBlob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = options.meta.fileName;
+                document.body.appendChild(a);
+                a.click();
+                a.remove();
+                setTimeout(() => URL.revokeObjectURL(url), 30_000);
               }
-
-              const url = URL.createObjectURL(downloadBlob);
-              const a = document.createElement('a');
-              a.href = url;
-              a.download = options.meta.fileName;
-              document.body.appendChild(a);
-              a.click();
-              a.remove();
-              setTimeout(() => {
-                URL.revokeObjectURL(url);
-                if (opfsDir) {
-                  void opfsDir.removeEntry(opfsTempName).catch(() => {});
-                }
-              }, 30_000);
 
               try {
                 dc.send(JSON.stringify({ type: 'stream-ack' }));
@@ -476,7 +473,11 @@ export async function receiveLargeFileOverWebRtc(options: {
               }
 
               await cleanupResources(false);
-              options.onComplete();
+              options.onComplete(
+                storedInOpfs
+                  ? { opfsFileName: opfsTempName, savedToDisk: false }
+                  : { savedToDisk: true }
+              );
             });
           }
         } catch (err) {

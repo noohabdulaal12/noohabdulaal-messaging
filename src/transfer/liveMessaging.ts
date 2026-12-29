@@ -78,6 +78,7 @@ export interface SelfSyncEnvelope {
   action: 'sync-request' | 'sync-snapshot' | 'sync-message' | 'sync-delete';
   accountCode: string;
   originSessionId: string;
+  wantReverseSync?: boolean;
   encryptedPayload?: EncryptedEnvelope;
 }
 
@@ -295,7 +296,8 @@ export class LiveMessenger {
 
   public sendSelfSync(
     action: SelfSyncEnvelope['action'],
-    encryptedPayload?: EncryptedEnvelope
+    encryptedPayload?: EncryptedEnvelope,
+    wantReverseSync?: boolean
   ) {
     if (!this.activeFriendCode) return;
     const envelope: SelfSyncEnvelope = {
@@ -303,6 +305,7 @@ export class LiveMessenger {
       action,
       accountCode: this.activeFriendCode,
       originSessionId: this.sessionId,
+      wantReverseSync,
       encryptedPayload,
     };
 
@@ -768,7 +771,7 @@ export class LiveMessenger {
             this.setStatus('connected');
             this.startHeartbeat(ws);
             this.flushUnconfirmedOutbound();
-            this.sendSelfSync('sync-request');
+            this.sendSelfSync('sync-request', undefined, true);
             return;
           }
 

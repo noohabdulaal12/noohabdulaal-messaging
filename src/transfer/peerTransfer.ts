@@ -541,10 +541,28 @@ export async function startSignaledReceiverSession(options: {
   const code = normalizePairingCodeInput(options.pairingCode);
   const pendingIce: RTCIceCandidateInit[] = [];
   let remoteDescSet = false;
+  let peerJoined = false;
   let cancelled = false;
+  let rehostTimer: ReturnType<typeof setTimeout> | null = null;
+  let rehostAttempts = 0;
+
+  const wakeRehost = () => {
+    if (cancelled || peerJoined) return;
+    if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+    if (!signaling.isConnected()) {
+      void tryRehost();
+    }
+  };
 
   const cleanup = () => {
     cancelled = true;
+    if (rehostTimer) {
+      clearTimeout(rehostTimer);
+      rehostTimer = null;
+    }
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', wakeRehost);
+    }
     signaling.disconnect();
     try {
       pc.close();
@@ -552,6 +570,41 @@ export async function startSignaledReceiverSession(options: {
       // ignore
     }
   };
+
+  const tryRehost = async () => {
+    if (cancelled || peerJoined || signaling.isConnected()) return;
+    if (rehostAttempts >= 10) return;
+    rehostAttempts++;
+    options.onProgress({
+      phase: 'waiting-for-peer',
+      statusText: `Reconnecting to relay for code ${options.pairingCode}...`,
+      transferredBytes: 0,
+      totalBytes: 0,
+      transferredChunks: 0,
+      totalChunks: 0,
+      bufferedAmount: 0,
+      backpressureActive: false,
+    });
+    try {
+      await signaling.connect(options.customSignalingUrl);
+      if (cancelled || peerJoined) return;
+      rehostAttempts = 0;
+      signaling.hostRoom(code);
+    } catch {
+      if (!cancelled && !peerJoined) {
+        rehostTimer = setTimeout(() => void tryRehost(), 2000);
+      }
+    }
+  };
+
+  signaling.onDisconnect(() => {
+    if (cancelled || peerJoined) return;
+    rehostTimer = setTimeout(() => void tryRehost(), 1500);
+  });
+
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', wakeRehost);
+  }
 
   pc.onicecandidate = (ev) => {
     if (ev.candidate && signaling.isConnected()) {
@@ -594,7 +647,20 @@ export async function startSignaledReceiverSession(options: {
       if (event.type === 'error') {
         throw new Error(event.message);
       }
+      if (event.type === 'room-hosted') {
+        options.onProgress({
+          phase: 'waiting-for-peer',
+          statusText: `Ready — waiting for sending device on pairing code ${options.pairingCode}...`,
+          transferredBytes: 0,
+          totalBytes: 0,
+          transferredChunks: 0,
+          totalChunks: 0,
+          bufferedAmount: 0,
+          backpressureActive: false,
+        });
+      }
       if (event.type === 'peer-joined') {
+        peerJoined = true;
         options.onProgress({
           phase: 'negotiating-webrtc',
           statusText: 'Sending device joined room — negotiating direct WebRTC link...',
@@ -683,9 +749,15 @@ export async function startSignaledSenderSession(options: {
   const pendingIce: RTCIceCandidateInit[] = [];
   let remoteDescSet = false;
   let cancelled = false;
+  let joinRetries = 0;
+  let joinRetryTimer: ReturnType<typeof setTimeout> | null = null;
 
   const cleanup = () => {
     cancelled = true;
+    if (joinRetryTimer) {
+      clearTimeout(joinRetryTimer);
+      joinRetryTimer = null;
+    }
     signaling.disconnect();
     try {
       pc.close();
@@ -736,6 +808,33 @@ export async function startSignaledSenderSession(options: {
       if (cancelled) return;
       try {
         if (event.type === 'error') {
+          if (
+            event.message.toLowerCase().includes('no receiving device found') &&
+            joinRetries < 3
+          ) {
+            joinRetries++;
+            options.onProgress({
+              phase: 'negotiating-webrtc',
+              statusText: `Looking for receiving device on code ${options.pairingCode} (attempt ${joinRetries + 1}/4)...`,
+              transferredBytes: 0,
+              totalBytes: options.encryptedBytes.byteLength,
+              transferredChunks: 0,
+              totalChunks: 0,
+              bufferedAmount: 0,
+              backpressureActive: false,
+            });
+            joinRetryTimer = setTimeout(() => {
+              if (!cancelled && signaling.isConnected()) {
+                signaling.joinRoom(code);
+              }
+            }, 800);
+            return;
+          }
+          if (event.message.toLowerCase().includes('no receiving device found')) {
+            throw new Error(
+              `${event.message} Make sure the receiving device is open on Transfer → Receive with this code.`
+            );
+          }
           throw new Error(event.message);
         }
         if (event.type === 'room-joined') {

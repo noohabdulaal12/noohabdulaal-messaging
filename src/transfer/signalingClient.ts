@@ -123,6 +123,7 @@ export class SignalingClient {
   private ws: WebSocket | null = null;
   private listeners = new Set<(event: ServerSignalEvent) => void>();
   private closeListeners = new Set<() => void>();
+  private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   public connectedUrl: string | null = null;
 
   public async connect(customUrl?: string): Promise<string> {
@@ -163,7 +164,7 @@ export class SignalingClient {
           }
           reject(new Error(`Signaling server timeout (${url})`));
         }
-      }, 3000);
+      }, 8000);
 
       ws.onopen = () => {
         if (!settled) {
@@ -190,7 +191,27 @@ export class SignalingClient {
     });
   }
 
+  private stopHeartbeat() {
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+  }
+
   private attachHandlers(ws: WebSocket) {
+    this.stopHeartbeat();
+    this.heartbeatTimer = setInterval(() => {
+      if (this.ws === ws && ws.readyState === WebSocket.OPEN) {
+        try {
+          ws.send(JSON.stringify({ type: 'ping' }));
+        } catch {
+          // ignore
+        }
+      } else {
+        this.stopHeartbeat();
+      }
+    }, 20_000);
+
     ws.onmessage = (ev) => {
       try {
         const parsed = JSON.parse(String(ev.data)) as ServerSignalEvent;
@@ -204,6 +225,7 @@ export class SignalingClient {
 
     ws.onclose = () => {
       if (this.ws === ws) {
+        this.stopHeartbeat();
         this.ws = null;
         this.connectedUrl = null;
       }
@@ -251,6 +273,7 @@ export class SignalingClient {
   }
 
   public disconnect() {
+    this.stopHeartbeat();
     if (this.ws) {
       try {
         if (this.ws.readyState === WebSocket.OPEN) {

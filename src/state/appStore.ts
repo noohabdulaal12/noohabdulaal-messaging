@@ -362,6 +362,7 @@ export async function addOrUpdateContactAction(input: {
   };
   await session.saveIdentity(updatedIdentity);
   setActiveIdentity(updatedIdentity);
+  mirrorProfileAndContactsToOwnDevices(updatedIdentity);
   showToast('success', existing ? `Updated contact ${name}` : `Saved ${name} to contacts`);
 }
 
@@ -385,6 +386,7 @@ export async function removeContactAction(friendCode: string) {
   };
   await session.saveIdentity(updatedIdentity);
   setActiveIdentity(updatedIdentity);
+  mirrorProfileAndContactsToOwnDevices(updatedIdentity);
   showToast('info', `Removed ${target.displayName} from contacts`);
 }
 
@@ -458,6 +460,7 @@ export async function updateContactAction(
   }
 
   showToast('success', `Updated contact ${newName}`);
+  mirrorProfileAndContactsToOwnDevices(updatedIdentity);
 }
 
 export async function toggleBlockCodeAction(friendCode: string, displayName?: string) {
@@ -481,6 +484,7 @@ export async function toggleBlockCodeAction(friendCode: string, displayName?: st
   };
   await session.saveIdentity(updatedIdentity);
   setActiveIdentity(updatedIdentity);
+  mirrorProfileAndContactsToOwnDevices(updatedIdentity);
 
   const label = displayName?.trim() || friendCode;
   showToast(
@@ -1848,6 +1852,68 @@ function recordTombstones(accountId: string, ids: string[]): Set<string> {
   return set;
 }
 
+function slimChatForSync(c: ChatThread): ChatThread {
+  return {
+    ...c,
+    peerAvatarDataUrl:
+      c.peerAvatarDataUrl && c.peerAvatarDataUrl.length > 8_000
+        ? undefined
+        : c.peerAvatarDataUrl,
+    groupMembers: c.groupMembers?.map((m) =>
+      m.avatarDataUrl && m.avatarDataUrl.length > 4_000
+        ? { ...m, avatarDataUrl: undefined }
+        : m
+    ),
+  };
+}
+
+function slimMessageForSync(m: ChatMessage): ChatMessage {
+  return m.attachment?.dataBase64 && m.attachment.dataBase64.length > 12_000
+    ? { ...m, attachment: { ...m.attachment, dataBase64: undefined } }
+    : m;
+}
+
+function slimContactForSync(c: ContactEntry): ContactEntry {
+  return c.avatarDataUrl && c.avatarDataUrl.length > 8_000
+    ? { ...c, avatarDataUrl: undefined }
+    : c;
+}
+
+function mirrorProfileAndContactsToOwnDevices(identity: AccountIdentityProfile) {
+  void deriveSelfSyncKey(identity).then(async (selfKey) => {
+    const encryptedPayload = await encryptJsonWithVaultKey(
+      {
+        contacts: (identity.contacts ?? []).map(slimContactForSync),
+        blockedCodes: identity.blockedCodes ?? [],
+        profile: {
+          displayName: identity.displayName,
+          bio: identity.bio,
+          statusText: identity.statusText,
+        },
+      },
+      selfKey
+    );
+    liveMessenger.sendSelfSync('sync-snapshot', encryptedPayload);
+  });
+}
+
+function mirrorMessageToOwnDevices(
+  identity: AccountIdentityProfile,
+  chat: ChatThread,
+  msg: ChatMessage
+) {
+  void deriveSelfSyncKey(identity).then(async (selfKey) => {
+    const encryptedPayload = await encryptJsonWithVaultKey(
+      {
+        chats: [slimChatForSync(chat)],
+        messages: [slimMessageForSync(msg)],
+      },
+      selfKey
+    );
+    liveMessenger.sendSelfSync('sync-message', encryptedPayload);
+  });
+}
+
 async function handleIncomingSelfSync(env: SelfSyncEnvelope) {
   const session = activeDbSession;
   const identity = activeIdentity();
@@ -1859,23 +1925,52 @@ async function handleIncomingSelfSync(env: SelfSyncEnvelope) {
       session.listAllMessages(),
     ]);
     const deletedMessageIds = Array.from(loadTombstones(identity.accountId));
-    if (allChats.length === 0 && allMessages.length === 0 && deletedMessageIds.length === 0) {
-      return;
-    }
-
-    // Exclude large inline base64 attachments from the 64 KB WebSocket sync snapshot
-    const slimMessages = allMessages.map((m) =>
-      m.attachment?.dataBase64 && m.attachment.dataBase64.length > 24_000
-        ? { ...m, attachment: { ...m.attachment, dataBase64: undefined } }
-        : m
-    );
+    const slimChats = allChats.map(slimChatForSync);
+    const slimContacts = (identity.contacts ?? []).map(slimContactForSync);
+    const blocked = identity.blockedCodes ?? [];
 
     const selfKey = await deriveSelfSyncKey(identity);
-    const encryptedPayload = await encryptJsonWithVaultKey(
-      { chats: allChats, messages: slimMessages, deletedMessageIds },
-      selfKey
-    );
-    liveMessenger.sendSelfSync('sync-snapshot', encryptedPayload);
+
+    // Packet 1: Chats, contacts, blocked list, profile & tombstones (keeps well under 64 KB WS cap)
+    if (
+      slimChats.length > 0 ||
+      slimContacts.length > 0 ||
+      blocked.length > 0 ||
+      deletedMessageIds.length > 0
+    ) {
+      const metaPayload = await encryptJsonWithVaultKey(
+        {
+          chats: slimChats,
+          contacts: slimContacts,
+          blockedCodes: blocked,
+          deletedMessageIds,
+          profile: {
+            displayName: identity.displayName,
+            bio: identity.bio,
+            statusText: identity.statusText,
+          },
+        },
+        selfKey
+      );
+      liveMessenger.sendSelfSync('sync-snapshot', metaPayload);
+    }
+
+    // Packets 2..N: Messages in small batches of 15 so large histories never exceed 64 KB
+    const BATCH_SIZE = 15;
+    const slimMessages = allMessages.map(slimMessageForSync);
+    for (let i = 0; i < slimMessages.length; i += BATCH_SIZE) {
+      const batchMsgs = slimMessages.slice(i, i + BATCH_SIZE);
+      const msgPayload = await encryptJsonWithVaultKey(
+        { messages: batchMsgs },
+        selfKey
+      );
+      liveMessenger.sendSelfSync('sync-snapshot', msgPayload);
+    }
+
+    // Trigger one-shot reverse sync so BOTH devices receive each other's offline changes
+    if (env.wantReverseSync) {
+      liveMessenger.sendSelfSync('sync-request', undefined, false);
+    }
     return;
   }
 
@@ -1887,6 +1982,9 @@ async function handleIncomingSelfSync(env: SelfSyncEnvelope) {
       chats?: ChatThread[];
       messages?: ChatMessage[];
       deletedMessageIds?: string[];
+      contacts?: ContactEntry[];
+      blockedCodes?: string[];
+      profile?: { displayName?: string; bio?: string; statusText?: string };
     }>(env.encryptedPayload, selfKey);
 
     // Handle live delete mirror or tombstone merge from snapshot
@@ -1917,28 +2015,133 @@ async function handleIncomingSelfSync(env: SelfSyncEnvelope) {
       }
     }
 
+    // Merge contacts, blocked codes, and profile metadata
+    let identityChanged = false;
+    let nextIdentity = identity;
+
+    if (Array.isArray(data.contacts) && data.contacts.length > 0) {
+      const existingContacts = nextIdentity.contacts ?? [];
+      const byCode = new Map(
+        existingContacts.map((c) => [normalizeFriendCode(c.friendCode), c])
+      );
+      for (const inc of data.contacts) {
+        const norm = normalizeFriendCode(inc.friendCode);
+        if (!norm) continue;
+        const prev = byCode.get(norm);
+        if (!prev) {
+          byCode.set(norm, inc);
+          identityChanged = true;
+        } else if (
+          prev.displayName !== inc.displayName ||
+          prev.muted !== inc.muted
+        ) {
+          byCode.set(norm, {
+            ...prev,
+            displayName: inc.displayName || prev.displayName,
+            muted: inc.muted ?? prev.muted,
+          });
+          identityChanged = true;
+        }
+      }
+      if (identityChanged) {
+        nextIdentity = { ...nextIdentity, contacts: Array.from(byCode.values()) };
+      }
+    }
+
+    if (Array.isArray(data.blockedCodes)) {
+      const mergedBlocked = Array.from(
+        new Set([
+          ...(nextIdentity.blockedCodes ?? []).map(normalizeFriendCode),
+          ...data.blockedCodes.map(normalizeFriendCode).filter(Boolean),
+        ])
+      );
+      const prevBlocked = (nextIdentity.blockedCodes ?? []).map(normalizeFriendCode);
+      if (mergedBlocked.length !== prevBlocked.length) {
+        nextIdentity = { ...nextIdentity, blockedCodes: mergedBlocked };
+        identityChanged = true;
+      }
+    }
+
+    if (data.profile) {
+      const nextName = data.profile.displayName || nextIdentity.displayName;
+      const nextBio =
+        data.profile.bio !== undefined ? data.profile.bio : nextIdentity.bio;
+      const nextStatus =
+        data.profile.statusText !== undefined
+          ? data.profile.statusText
+          : nextIdentity.statusText;
+      if (
+        nextName !== nextIdentity.displayName ||
+        nextBio !== nextIdentity.bio ||
+        nextStatus !== nextIdentity.statusText
+      ) {
+        nextIdentity = {
+          ...nextIdentity,
+          displayName: nextName,
+          bio: nextBio,
+          statusText: nextStatus,
+        };
+        identityChanged = true;
+      }
+    }
+
+    if (identityChanged) {
+      await session.saveIdentity(nextIdentity);
+      setActiveIdentity(nextIdentity);
+    }
+
     const incomingChats = Array.isArray(data.chats) ? data.chats : [];
     const incomingMessages = Array.isArray(data.messages) ? data.messages : [];
     if (incomingChats.length === 0 && incomingMessages.length === 0 && !changed) return;
 
     const existingChats = await session.listChats();
     const existingChatMap = new Map(existingChats.map((c) => [c.id, c]));
+    const dmByPeerCode = new Map<string, ChatThread>();
+    const groupByGroupId = new Map<string, ChatThread>();
+    for (const c of existingChats) {
+      if (c.isGroup && c.groupId) groupByGroupId.set(c.groupId, c);
+      else if (!c.isGroup) dmByPeerCode.set(normalizeFriendCode(c.peerFriendCode), c);
+    }
+
+    // Maps incoming chatId -> local canonical chatId (prevents duplicate threads across devices)
+    const chatIdRemap = new Map<string, string>();
 
     for (const c of incomingChats) {
-      const local = existingChatMap.get(c.id);
+      const local =
+        existingChatMap.get(c.id) ??
+        (c.isGroup && c.groupId
+          ? groupByGroupId.get(c.groupId)
+          : dmByPeerCode.get(normalizeFriendCode(c.peerFriendCode)));
+
       if (!local) {
         await session.saveChat(c);
         existingChatMap.set(c.id, c);
+        if (c.isGroup && c.groupId) groupByGroupId.set(c.groupId, c);
+        else if (!c.isGroup) dmByPeerCode.set(normalizeFriendCode(c.peerFriendCode), c);
+        chatIdRemap.set(c.id, c.id);
         changed = true;
-      } else if (c.updatedAt > local.updatedAt) {
-        await session.saveChat({
-          ...local,
-          lastMessagePreview: c.lastMessagePreview,
-          updatedAt: c.updatedAt,
-          peerEncryptionPublicJwk:
-            local.peerEncryptionPublicJwk ?? c.peerEncryptionPublicJwk,
-        });
-        changed = true;
+      } else {
+        chatIdRemap.set(c.id, local.id);
+        if (c.updatedAt > local.updatedAt || c.muted !== local.muted) {
+          const updatedLocal: ChatThread = {
+            ...local,
+            lastMessagePreview:
+              c.updatedAt > local.updatedAt
+                ? c.lastMessagePreview
+                : local.lastMessagePreview,
+            updatedAt: Math.max(local.updatedAt, c.updatedAt),
+            muted: c.muted ?? local.muted,
+            peerEncryptionPublicJwk:
+              local.peerEncryptionPublicJwk ?? c.peerEncryptionPublicJwk,
+            groupMembers:
+              local.isGroup && c.groupMembers
+                ? mergeGroupMembers(local.groupMembers ?? [], c.groupMembers)
+                : local.groupMembers,
+          };
+          await session.saveChat(updatedLocal);
+          existingChatMap.set(local.id, updatedLocal);
+          changed = true;
+        }
       }
     }
 
@@ -1948,8 +2151,11 @@ async function handleIncomingSelfSync(env: SelfSyncEnvelope) {
     for (const m of incomingMessages) {
       // Never resurrect a message that was tombstoned/deleted on either device
       if (tombstones.has(m.id) || existingMsgIds.has(m.id)) continue;
-      const parentChat = existingChatMap.get(m.chatId);
-      await session.saveMessage(m, parentChat);
+      const mappedChatId = chatIdRemap.get(m.chatId) ?? m.chatId;
+      const parentChat = existingChatMap.get(mappedChatId);
+      const normalizedMsg =
+        mappedChatId !== m.chatId ? { ...m, chatId: mappedChatId } : m;
+      await session.saveMessage(normalizedMsg, parentChat);
       existingMsgIds.add(m.id);
       changed = true;
     }
@@ -2941,6 +3147,7 @@ export async function sendFileAttachmentAction(file: File) {
     setMessages((prev) => [...prev, localMsg]);
     setChats(updatedChats);
   });
+  mirrorMessageToOwnDevices(identity, updatedChat, localMsg);
 
   if (!deliveredViaP2p && remoteAttachment) {
     const signature = await signMessageContent('', now, identity.signingPrivateJwk);
@@ -3341,6 +3548,7 @@ export async function updateActiveProfileAction(updates: {
   }
 
   await refreshStorageEstimate();
+  mirrorProfileAndContactsToOwnDevices(updatedIdentity);
   showToast('success', 'Profile updated');
 }
 

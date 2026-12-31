@@ -800,7 +800,7 @@ export function ChatWorkspace() {
                   ? 'Paste GRP1:... invite code'
                   : newChatMode() === 'group'
                     ? availableGroupContacts().length > 0
-                      ? 'Other member codes (optional, comma-separated)'
+                      ? 'Other codes (optional)'
                       : 'Member codes (comma-separated)'
                     : 'Friend code (e.g. K7M4-P9X2-B6TQ)'
               }
@@ -1497,8 +1497,8 @@ export function ChatWorkspace() {
                           type="text"
                           placeholder={
                             addableGroupContacts().length > 0
-                              ? 'Other friend codes (comma-separated)...'
-                              : 'Add friend codes (comma-separated)...'
+                              ? 'Other codes (optional)...'
+                              : 'Add friend codes...'
                           }
                           value={addMemberCode()}
                           onInput={(e) => setAddMemberCode(e.currentTarget.value)}

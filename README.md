@@ -1,10 +1,16 @@
-# Messaging (`messaging.noohabdulaal.com`)
+# Messaging
 
-A local-first, web-only messaging app built with **SolidJS + TypeScript + Vite** and deployable on **Cloudflare Pages + Workers (Durable Objects)**.
+**Live Demo:** **[https://messaging.noohabdulaal.com](https://messaging.noohabdulaal.com)**
+
+> **10-Second Test:** Open the live demo in two browser tabs (or on your phone + desktop) → create a local account in each (no phone/email needed) → click your **`#CODE · Copy`** chip at the top → click **`+ New`** in the other tab and paste the code to send E2E-encrypted messages, files, or start a voice call.
+
+![Messaging Desktop View](./desktop-view.png)
+
+A local-first, web-only messaging app built with **SolidJS + TypeScript + Vite** and deployable on **Cloudflare Workers Static Assets + Durable Objects**.
 
 - **Zero WASM / Zero Desktop Wrappers / Zero Third-Party Crypto Libraries** — strictly native browser **Web Crypto API** (`ECDSA P-256`, `ECDH P-256`, `PBKDF2-HMAC-SHA256`, `AES-256-GCM`, `SHA-256`), `CompressionStream` / `DecompressionStream` (`gzip`), `MediaRecorder`, and **WebAuthn / Passkeys**.
-- **No Phone Number, Email, or Central Chat Database** — every account lives in its own isolated IndexedDB (`app_profile_<accountId>`), explicitly closed and cleared from memory on switch/lock.
-- **Tiny Production Bundle** — **~51 KB gzipped JS** (+ 3.5 KB CSS).
+- **No Phone Number, Email, or Central Chat Database** — every account lives in its own isolated IndexedDB (`app_profile_<accountId>`) and OPFS directory, explicitly closed and cleared from memory on switch/lock.
+- **Tiny Production Bundle** — **~69 KB gzipped JS** (+ 4.5 KB CSS).
 
 ---
 

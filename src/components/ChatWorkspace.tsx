@@ -800,8 +800,8 @@ export function ChatWorkspace() {
                   ? 'Paste GRP1:... invite code'
                   : newChatMode() === 'group'
                     ? availableGroupContacts().length > 0
-                      ? 'Other codes (optional)'
-                      : 'Member codes (comma-separated)'
+                      ? 'Extra codes (optional)'
+                      : 'Member friend codes'
                     : 'Friend code (e.g. K7M4-P9X2-B6TQ)'
               }
               value={newPeerCode()}
@@ -812,6 +812,11 @@ export function ChatWorkspace() {
                 (newChatMode() === 'group' && selectedGroupContactCodes().length === 0)
               }
             />
+            <Show when={newChatMode() === 'group'}>
+              <span class="muted-xs">
+                Separate multiple codes with commas or spaces.
+              </span>
+            </Show>
             <button type="submit" class="btn btn-primary btn-sm">
               {newChatMode() === 'join'
                 ? 'Join group'
@@ -1524,6 +1529,9 @@ export function ChatWorkspace() {
                           Copy code
                         </button>
                       </div>
+                      <span class="muted-xs">
+                        Separate multiple codes with commas or spaces.
+                      </span>
                     </form>
                   </Show>
                 </div>

@@ -7,7 +7,7 @@ import {
   utf8ToBytes,
 } from './encoding';
 
-export const PIN_PBKDF2_ITERATIONS = 210_000;
+export const PIN_PBKDF2_ITERATIONS = 600_000;
 
 export interface WrappedVaultKeyRecord {
   saltBase64: string;

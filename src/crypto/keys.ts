@@ -189,6 +189,26 @@ export async function signBlobUpload(
   return bytesToBase64(new Uint8Array(signature));
 }
 
+export async function signTurnAuth(
+  timestamp: number,
+  signingPrivateJwk: JsonWebKey
+): Promise<string> {
+  const privateKey = await crypto.subtle.importKey(
+    'jwk',
+    signingPrivateJwk,
+    { name: 'ECDSA', namedCurve: 'P-256' },
+    false,
+    ['sign']
+  );
+  const payload = utf8ToBytes(`turn-auth:${timestamp}`);
+  const signature = await crypto.subtle.sign(
+    { name: 'ECDSA', hash: 'SHA-256' },
+    privateKey,
+    toArrayBuffer(payload)
+  );
+  return bytesToBase64(new Uint8Array(signature));
+}
+
 export async function derivePeerSharedKey(
   ownEncryptionPrivateJwk: JsonWebKey,
   peerEncryptionPublicJwk: JsonWebKey

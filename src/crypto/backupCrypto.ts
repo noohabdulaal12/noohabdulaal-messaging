@@ -22,7 +22,7 @@ const MAGIC_ASCII = 'MSGBKP01';
 const FORMAT_VERSION = 1;
 const FLAG_GZIP = 0x01;
 const HEADER_LENGTH = 8 + 1 + 1 + 4 + 16 + 12; // 42 bytes
-export const DEFAULT_BACKUP_PBKDF2_ITERATIONS = 250_000;
+export const DEFAULT_BACKUP_PBKDF2_ITERATIONS = 600_000;
 
 export class InvalidBackupFileError extends Error {
   constructor(message = 'Invalid or corrupted .enc backup file.') {

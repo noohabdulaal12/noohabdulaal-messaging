@@ -23,6 +23,10 @@ const BLOB_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7-day auto-expiry for blind encr
 const MAX_SQLITE_BLOB_BYTES = 1_500_000; // ~1.5 MB ciphertext cap when R2 is not bound
 const MAX_R2_BLOB_BYTES = 15 * 1024 * 1024; // 15 MB ciphertext cap when R2 is bound
 const MAX_QUEUED_PER_CODE = 500;
+const MAX_SQLITE_BLOBS = 200; // Hard cap on DO SQLite encrypted_blobs rows to prevent storage exhaustion
+const MAX_REGISTRATIONS_PER_IP_HOUR = 15;
+const MAX_TURN_MINTS_PER_IP_HOUR = 30;
+const IP_LIMIT_WINDOW_MS = 60 * 60 * 1000;
 const RATE_LIMIT_WINDOW_MS = 10_000;
 const RATE_LIMIT_MAX_EVENTS = 60;
 
@@ -34,8 +38,8 @@ const CORS_HEADERS: Record<string, string> = {
 
 const BLOB_AUTH_MAX_SKEW_MS = 5 * 60 * 1000; // ±5 minutes
 
-async function verifyBlobPutSignature(
-  dropId: string,
+async function verifySignedAction(
+  messageText: string,
   timestampRaw: string,
   signatureBase64: string,
   signingPublicJwk: JsonWebKey
@@ -52,7 +56,7 @@ async function verifyBlobPutSignature(
       false,
       ['verify']
     );
-    const payload = new TextEncoder().encode(`blob-put:${dropId}:${ts}`);
+    const payload = new TextEncoder().encode(messageText);
     const sigBytes = base64ToBytes(signatureBase64);
     return await crypto.subtle.verify(
       { name: 'ECDSA', hash: 'SHA-256' },
@@ -63,6 +67,20 @@ async function verifyBlobPutSignature(
   } catch {
     return false;
   }
+}
+
+async function verifyBlobPutSignature(
+  dropId: string,
+  timestampRaw: string,
+  signatureBase64: string,
+  signingPublicJwk: JsonWebKey
+): Promise<boolean> {
+  return verifySignedAction(
+    `blob-put:${dropId}:${Number(timestampRaw)}`,
+    timestampRaw,
+    signatureBase64,
+    signingPublicJwk
+  );
 }
 
 function normalizeCode(raw: string): string {
@@ -173,34 +191,46 @@ export default {
     }
 
     // --- Ephemeral Cloudflare Realtime TURN Credentials (/turn-credentials) ---
+    // Only mints TURN credentials for ECDSA-authenticated accounts (prevents anonymous quota scraping);
+    // unauthenticated requests safely receive STUN-only fallback.
     if (url.pathname === '/turn-credentials' && request.method === 'GET') {
       const keyId = env.TURN_KEY_ID?.trim();
       const apiToken = env.TURN_KEY_API_TOKEN?.trim();
-      if (keyId && apiToken) {
+      if (keyId && apiToken && request.headers.get('X-Auth-Code')) {
         try {
-          const cfRes = await fetch(
-            `https://rtc.live.cloudflare.com/v1/turn/keys/${encodeURIComponent(keyId)}/credentials/generate-ice-servers`,
-            {
+          const id = env.RELAY_ROOM.idFromName('global-hub');
+          const stub = env.RELAY_ROOM.get(id);
+          const authCheck = await stub.fetch(
+            new Request('https://internal/verify-turn-auth', {
               method: 'POST',
-              headers: {
-                Authorization: `Bearer ${apiToken}`,
-                'Content-Type': 'application/json',
-              },
-              body: JSON.stringify({ ttl: 3600 }),
-              signal: AbortSignal.timeout(3500),
-            }
+              headers: request.headers,
+            })
           );
-          if (cfRes.ok) {
-            const data = (await cfRes.json()) as { iceServers?: unknown };
-            const servers = Array.isArray(data.iceServers)
-              ? data.iceServers
-              : data.iceServers && typeof data.iceServers === 'object'
-                ? [data.iceServers]
-                : null;
-            if (servers && servers.length > 0) {
-              return new Response(JSON.stringify({ iceServers: servers }), {
-                headers: { 'Content-Type': 'application/json', ...CORS_HEADERS },
-              });
+          if (authCheck.ok) {
+            const cfRes = await fetch(
+              `https://rtc.live.cloudflare.com/v1/turn/keys/${encodeURIComponent(keyId)}/credentials/generate-ice-servers`,
+              {
+                method: 'POST',
+                headers: {
+                  Authorization: `Bearer ${apiToken}`,
+                  'Content-Type': 'application/json',
+                },
+                body: JSON.stringify({ ttl: 3600 }),
+                signal: AbortSignal.timeout(3500),
+              }
+            );
+            if (cfRes.ok) {
+              const data = (await cfRes.json()) as { iceServers?: unknown };
+              const servers = Array.isArray(data.iceServers)
+                ? data.iceServers
+                : data.iceServers && typeof data.iceServers === 'object'
+                  ? [data.iceServers]
+                  : null;
+              if (servers && servers.length > 0) {
+                return new Response(JSON.stringify({ iceServers: servers }), {
+                  headers: { 'Content-Type': 'application/json', ...CORS_HEADERS },
+                });
+              }
             }
           }
         } catch {
@@ -295,6 +325,7 @@ type SocketMeta = {
   roomCode?: string;
   roomRole?: 'host' | 'guest';
   chatCode?: string;
+  clientIp?: string;
 };
 
 type PendingAuth = {
@@ -314,6 +345,8 @@ export class RelayRoom implements DurableObject {
   private schemaReady = false;
   private pendingAuthBySocket = new WeakMap<WebSocket, PendingAuth>();
   private rateBySocket = new WeakMap<WebSocket, RateState>();
+  private ipRegRate = new Map<string, RateState>();
+  private ipTurnRate = new Map<string, RateState>();
 
   constructor(ctx: DurableObjectState) {
     this.ctx = ctx;
@@ -561,6 +594,20 @@ export class RelayRoom implements DurableObject {
           { status: 413, headers: CORS_HEADERS }
         );
       }
+      const blobCountRows = this.ctx.storage.sql
+        .exec<{ cnt: number }>(`SELECT COUNT(*) AS cnt FROM encrypted_blobs`)
+        .toArray();
+      const currentBlobs = blobCountRows[0]?.cnt ?? 0;
+      if (currentBlobs >= MAX_SQLITE_BLOBS) {
+        const toEvict = currentBlobs - MAX_SQLITE_BLOBS + 1;
+        this.ctx.storage.sql.exec(
+          `DELETE FROM encrypted_blobs
+           WHERE id IN (
+             SELECT id FROM encrypted_blobs ORDER BY created_at ASC LIMIT ?
+           )`,
+          toEvict
+        );
+      }
       this.ctx.storage.sql.exec(
         `INSERT OR REPLACE INTO encrypted_blobs (id, data, created_at) VALUES (?, ?, ?)`,
         dropId,
@@ -597,8 +644,54 @@ export class RelayRoom implements DurableObject {
     return new Response('Method not allowed', { status: 405, headers: CORS_HEADERS });
   }
 
+  private checkIpBucket(
+    map: Map<string, RateState>,
+    ip: string,
+    maxEvents: number
+  ): boolean {
+    const key = ip || 'unknown';
+    const now = Date.now();
+    // Bound in-memory map size under DDoS
+    if (map.size > 5000) {
+      for (const [k, v] of map.entries()) {
+        if (now - v.windowStart > IP_LIMIT_WINDOW_MS) map.delete(k);
+      }
+    }
+    const state = map.get(key);
+    if (!state || now - state.windowStart > IP_LIMIT_WINDOW_MS) {
+      map.set(key, { windowStart: now, count: 1 });
+      return true;
+    }
+    if (state.count >= maxEvents) return false;
+    state.count++;
+    return true;
+  }
+
+  private async verifyTurnAuthFromRequest(request: Request): Promise<boolean> {
+    const ip = request.headers.get('CF-Connecting-IP') ?? 'unknown';
+    if (!this.checkIpBucket(this.ipTurnRate, ip, MAX_TURN_MINTS_PER_IP_HOUR)) {
+      return false;
+    }
+    const code = normalizeCode(request.headers.get('X-Auth-Code') ?? '');
+    const ts = request.headers.get('X-Auth-Timestamp') ?? '';
+    const sig = request.headers.get('X-Auth-Signature') ?? '';
+    if (!code || !ts || !sig) return false;
+    const owner = this.getCodeOwner(code);
+    if (!owner) return false;
+    return verifySignedAction(
+      `turn-auth:${Number(ts)}`,
+      ts,
+      sig,
+      owner.signingJwk
+    );
+  }
+
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
+    if (url.pathname === '/verify-turn-auth') {
+      const ok = await this.verifyTurnAuthFromRequest(request);
+      return new Response(ok ? 'ok' : 'unauthorized', { status: ok ? 200 : 401 });
+    }
     if (url.pathname.startsWith('/verify-blob-auth/')) {
       const dropId = url.pathname.slice('/verify-blob-auth/'.length);
       const ok = await this.verifyBlobAuthFromRequest(request, dropId);
@@ -616,8 +709,9 @@ export class RelayRoom implements DurableObject {
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
 
+    const clientIp = request.headers.get('CF-Connecting-IP') ?? undefined;
     this.ctx.acceptWebSocket(server);
-    server.serializeAttachment({} satisfies SocketMeta);
+    server.serializeAttachment({ clientIp } satisfies SocketMeta);
     safeSend(server, { type: 'welcome', serverTime: Date.now() });
 
     return new Response(null, { status: 101, webSocket: client });
@@ -770,6 +864,17 @@ export class RelayRoom implements DurableObject {
           message: 'Friend code is already bound to a different cryptographic key.',
         });
         return;
+      }
+
+      if (!existingOwner) {
+        const ip = this.getMeta(ws).clientIp ?? 'unknown';
+        if (!this.checkIpBucket(this.ipRegRate, ip, MAX_REGISTRATIONS_PER_IP_HOUR)) {
+          safeSend(ws, {
+            type: 'error',
+            message: 'Too many new account registrations from this IP. Try again later.',
+          });
+          return;
+        }
       }
 
       this.saveCodeOwner(

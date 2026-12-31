@@ -48,6 +48,7 @@ import {
   streamLargeFileOverWebRtc,
 } from '../transfer/streamingFileTransfer';
 import { getBlobEndpointUrl } from '../transfer/signalingClient';
+import { setIceAuthIdentity } from '../transfer/iceServers';
 import {
   VoiceCallManager,
   type CallSignalPayload,
@@ -584,6 +585,7 @@ export function getActiveDbSession(): ProfileDbSession | null {
  */
 export function closeAndClearActiveAccount(reason = 'Account switch') {
   voiceCallManager.hangup();
+  setIceAuthIdentity(null);
   liveMessenger.stop();
   const closedDb = activeDbSession?.dbName ?? null;
   if (activeDbSession) {
@@ -663,6 +665,10 @@ async function mountUnlockedSession(
     'MOUNTED_IDB',
     `Opened ${session.dbName} (${session.isEncryptedAtRest() ? 'AES-256-GCM PIN Vault' : 'Isolated Profile DB'})`
   );
+  setIceAuthIdentity({
+    friendCode: identity.friendCode,
+    signingPrivateJwk: identity.signingPrivateJwk,
+  });
   liveMessenger.start(identity);
   // Immediately ask any other open tab running the same account to sync via BroadcastChannel
   liveMessenger.sendSelfSync('sync-request');
@@ -3775,6 +3781,10 @@ export async function changeFriendCodeAction(
   await refreshRegistryList();
 
   // Reconnect and pin the new friend code on the relay immediately
+  setIceAuthIdentity({
+    friendCode: updatedIdentity.friendCode,
+    signingPrivateJwk: updatedIdentity.signingPrivateJwk,
+  });
   liveMessenger.start(updatedIdentity);
 
   let notifiedCount = 0;
